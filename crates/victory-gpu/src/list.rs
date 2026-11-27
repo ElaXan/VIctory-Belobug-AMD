@@ -134,6 +134,13 @@ struct List {
     /// ([`thin`]; then there is no `host`).
     #[cfg(windows)]
     thin: thin::Front,
+    /// A worker's wrapper belongs to one recording. Once detached it
+    /// needs no native command list until checked out for another one.
+    #[cfg(windows)]
+    thin_back: bool,
+    /// On a thin back list after close, until the queue takes it.
+    #[cfg(windows)]
+    thin_ownership: thin::Ownership,
 }
 
 /// One part of a title list cut at its waits: the waits the queue stands
@@ -196,6 +203,7 @@ pub(crate) struct Detached {
     host: crate::host::HostList,
     _uploads: Vec<Upload>,
     _state: crate::draw::State,
+    _thin_ownership: thin::Ownership,
 }
 
 #[cfg(windows)]
@@ -267,6 +275,22 @@ fn fresh_list() -> Option<crate::host::HostList> {
     }
 }
 
+#[cfg(windows)]
+impl List {
+    /// A title-visible list keeps a closed host list for its next Reset.
+    /// A thin back list is not reset by the title: its host side moves
+    /// into the submission, leaving the wrapper empty.
+    fn take_host(&mut self) -> Option<crate::host::HostList> {
+        self.host.as_ref()?;
+        if self.thin_back {
+            return self.host.take();
+        }
+        let fresh = fresh_list()?;
+        fresh.close();
+        self.host.replace(fresh)
+    }
+}
+
 /// The host sides of lists whose submission has run (submissions are
 /// waited for; `ran` names the ones it ran, by their place in `lists`):
 /// what they held is let go, as before, and the host lists are reset and
@@ -276,10 +300,11 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
     if !pools() {
         return;
     }
-    for (i, Detached { host, _uploads, _state }) in lists.into_iter().enumerate() {
+    for (i, Detached { host, _uploads, _state, _thin_ownership }) in lists.into_iter().enumerate() {
         // The descriptor slots and the upload memory its commands named.
         drop(_state);
         drop(_uploads);
+        drop(_thin_ownership);
         if !ran.contains(&i) || IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= IDLE_MOST.0 {
             continue;
         }
@@ -373,8 +398,7 @@ pub(crate) fn cut_list(this: This) -> bool {
 pub(crate) type Parts = Vec<(Vec<ValueWait>, Vec<Detached>, Vec<usize>)>;
 
 /// Takes the host sides of the submitted `lists`, part by part ([`cut`]),
-/// and leaves each list a new, closed host list for its next reset, as
-/// [`detach`] does. What comes back is in the order the queue runs it: a
+/// as [`detach`] does. The host lists come back in execution order: a
 /// new entry starts at every part that has waits; host lists without
 /// waits join the entry before them. The list's upload memory and draw
 /// state (its dynamic descriptor slots) go with its last part, which runs
@@ -404,16 +428,10 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
             }
             continue;
         }
-        let Some(fresh) = fresh_list() else {
-            continue;
-        };
-        // A new host list is open; the title's next call on its list is a
-        // reset, which wants it closed.
-        fresh.close();
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
-        let Some(host) = list.host.replace(fresh) else {
+        let Some(host) = list.take_host() else {
             continue;
         };
         let earlier = std::mem::take(&mut list.earlier);
@@ -430,6 +448,7 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
                         host: part.host,
                         _uploads: Vec::new(),
                         _state: Default::default(),
+                        _thin_ownership: Default::default(),
                     },
                 )
             })
@@ -440,6 +459,7 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
                 host,
                 _uploads: uploads,
                 _state: state,
+                _thin_ownership: std::mem::take(&mut list.thin_ownership),
             },
         ));
         let mut last = None;
@@ -462,8 +482,8 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
 }
 
 /// Takes the host sides of submitted lists (each once, however often the
-/// submission names it) and leaves each list a new, closed host list for
-/// its next reset: what was taken, and which of them run in what order.
+/// submission names it): what was taken, and which of them run in what
+/// order. Title-visible lists keep a closed host list for their next reset.
 #[cfg(windows)]
 pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
     let mut taken: Vec<(This, Detached)> = Vec::new();
@@ -476,24 +496,19 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
             order.push(i);
             continue;
         }
-        let Some(fresh) = fresh_list() else {
-            continue;
-        };
-        // A new host list is open; the title's next call on its list is a
-        // reset, which wants it closed.
-        fresh.close();
         let list = this.cast_mut().cast::<List>();
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
-        let (host, uploads, state) = unsafe {
-            let Some(host) = (*list).host.replace(fresh) else {
+        let (host, uploads, state, ownership) = unsafe {
+            let Some(host) = (*list).take_host() else {
                 continue;
             };
             let uploads =
                 std::mem::take(&mut *(*list).uploads.lock().unwrap_or_else(|e| e.into_inner()));
             let state =
                 std::mem::take(&mut *(*list).state.lock().unwrap_or_else(|e| e.into_inner()));
-            (host, uploads, state)
+            let ownership = std::mem::take(&mut (*list).thin_ownership);
+            (host, uploads, state, ownership)
         };
         order.push(taken.len());
         taken.push((
@@ -502,6 +517,7 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
                 host,
                 _uploads: uploads,
                 _state: state,
+                _thin_ownership: ownership,
             },
         ));
     }
@@ -575,15 +591,25 @@ fn new_list(
     }
     tracing::debug!(kind, "command list");
     #[cfg(windows)]
-    if thin::on() {
-        let mut list = boxed(kind, pipeline, true);
-        list.thin.begin(kind, pipeline);
-        return object::hand_out(LIST, list, iid, &LIST_IIDS, out);
-    }
-    object::hand_out(LIST, boxed(kind, pipeline, false), iid, &LIST_IIDS, out)
+    let list = {
+        let thin = thin::on();
+        let mut list = boxed(kind, pipeline, thin);
+        if thin {
+            list.thin.begin(kind, pipeline);
+        } else if let Some(host) = crate::host::host() {
+            match host.new_list() {
+                Ok(host) => list.host = Some(host),
+                Err(e) => tracing::warn!(error = %e, "no host command list"),
+            }
+        }
+        list
+    };
+    #[cfg(not(windows))]
+    let list = boxed(kind, pipeline, false);
+    object::hand_out(LIST, list, iid, &LIST_IIDS, out)
 }
 
-/// A list; with `thin` one whose calls are written down (it has no host list).
+/// A list wrapper, with the vtable for immediate or deferred translation.
 fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
     #[cfg(not(windows))]
     let _ = thin;
@@ -607,13 +633,7 @@ fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
         newer: [0; 256],
         uploads: Default::default(),
         #[cfg(windows)]
-        host: crate::host::host().filter(|_| !thin).and_then(|h| match h.new_list() {
-            Ok(list) => Some(list),
-            Err(e) => {
-                tracing::warn!(error = %e, "no host command list");
-                None
-            }
-        }),
+        host: None,
         #[cfg(windows)]
         state: {
             let mut state = crate::draw::State::default();
@@ -626,6 +646,10 @@ fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
         gate: Vec::new(),
         #[cfg(windows)]
         thin: Default::default(),
+        #[cfg(windows)]
+        thin_back: false,
+        #[cfg(windows)]
+        thin_ownership: Default::default(),
     });
     #[cfg(not(windows))]
     let _ = pipeline;

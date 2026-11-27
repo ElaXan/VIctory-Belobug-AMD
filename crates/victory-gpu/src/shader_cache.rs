@@ -213,6 +213,18 @@ fn cached(
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
     refresh: bool,
 ) -> Result<HostShader, String> {
+    // Correcting these material and skin shaders must not invalidate
+    // other shaders, or reuse the old float form of these passes.
+    let packed_skin_key;
+    let build = if victory_shader::emit::uses_typed_skin_images(container) {
+        let mut hash = blake3::Hasher::new();
+        hash.update(build);
+        hash.update(b"skin UINT images v3");
+        packed_skin_key = *hash.finalize().as_bytes();
+        &packed_skin_key
+    } else {
+        build
+    };
     cached_by(cache, build, SOURCE, container, translate, refresh)
 }
 

@@ -2,6 +2,7 @@
 #   scripts\play.ps1 -Exe <path of your own copy's executable>
 # -Safe         without the newer, faster ways (the first thing to try when something is wrong)
 # -RayTracing   the title's own ray-traced indirect light: lit interiors, about a third slower
+# -Performance  Series S at 720p, cheaper indirect lighting and bounded streaming for 8 GiB GPUs
 # -Fsr4K        PC FidelityFX 4.1.2 at 3840x2160 (quality, balanced or performance)
 # -Build        target\diag (the default, the build all measurements are of) or target\release
 # -More         other settings: -More @{VICTORY_PANEL='1'}
@@ -12,8 +13,12 @@ param(
     [switch]$RayTracing,
     [ValidateSet('quality', 'balanced', 'performance')][string]$Fsr4K,
     [ValidateSet('diag', 'release')][string]$Build = 'diag',
-    [hashtable]$More = @{}
+    [hashtable]$More = @{},
+    [switch]$Performance
 )
+if ($Performance -and ($Safe -or $RayTracing -or $Fsr4K)) {
+    throw '-Performance cannot be combined with -Safe, -RayTracing or -Fsr4K.'
+}
 $settings = @{
     VICTORY_TEXTURE_NO_WAIT = '1'; VICTORY_RELAY = '2'; VICTORY_WIDE_BACK = '1'; VICTORY_CARD_REHASH_RUNS = '1'
     VICTORY_JOIN_COPIES = '1'; VICTORY_INDIRECT_WINDOW = '1'; VICTORY_RELAY_COPY = '1'; VICTORY_CARD_STEPS = '2'
@@ -27,7 +32,20 @@ if ($Safe) {
 }
 if ($RayTracing) { $settings.VICTORY_BVH_BUILDER = '1' }
 if ($Fsr4K) { $settings.VICTORY_FSR_4K = $Fsr4K.ToLowerInvariant() }
+if ($Performance) {
+    $settings.VICTORY_OUTPUT = '1280x720'; $settings.VICTORY_AMBIENT_LOW_RES = '1'
+    $settings.VICTORY_PORT_CONSTANTS = '1'; $settings.VICTORY_PORT_DESCRIPTORS = '1'
+    $settings.VICTORY_PORT_CBV = '1'; $settings.VICTORY_PORT_GUARD = '1'; $settings.VICTORY_PORT_JOURNAL = '1'
+    $settings.VICTORY_RESIDENCY = '1'; $settings.VICTORY_TEXTURE_MAX = '512'
+    # The 720p prologue uses about 930 MiB of render targets. The general
+    # 3 GiB reserve left streamed face textures waiting even with VRAM free.
+    $settings.VICTORY_CARD_ROOM_FOR_TARGETS_MB = '1024'; $settings.VICTORY_TEXTURE_ROOM_PERCENT = '94'
+    $settings.VICTORY_EARLY_TEXTURES_MS = '2'; $settings.VICTORY_TEXTURE_STAGE_MS = '6'
+    $settings.VICTORY_TEXTURE_CATCHUP = '0'
+    $settings.VICTORY_CARD_BUFFERS_MIN_MB = '1'; $settings.VICTORY_CARD_BUFFERS_MB = '1024'
+}
 foreach ($k in $More.Keys) { $settings[$k] = $More[$k] }
+if ($Performance) { $settings.Remove('VICTORY_BVH_BUILDER') }
 
 $victory = Join-Path $PSScriptRoot "..\target\$Build\victory.exe"
 if (-not (Test-Path $victory)) { Write-Host "No $victory. Build it first (README.md)."; exit 1 }
@@ -44,5 +62,7 @@ if ($discarded) {
     Write-Host "Discarded inherited values for $($discarded.Name -join ', '). Use -More to pass them explicitly."
 }
 $Exe = (Resolve-Path $Exe).Path
+$runArgs = @('run', $Exe, '--execute')
+if ($Performance) { $runArgs += @('--console', 'series-s') }
 Push-Location (Join-Path $PSScriptRoot '..')   # victory.toml is looked for here
-try { & $victory run $Exe --execute } finally { Pop-Location }
+try { & $victory @runArgs } finally { Pop-Location }

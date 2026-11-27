@@ -597,8 +597,16 @@ fn heap_spread() -> bool {
 
 /// The host copy and range the buffer view of each of a heap's slots reads
 /// ([`State::heap_buffers`]), by slot.
-#[derive(Default)]
-struct HeapRanges<T>(Vec<Option<(T, u64, u64)>>);
+struct HeapRanges<T> {
+    slots: Vec<Option<(T, u64, u64)>>,
+    occupied: Vec<u64>,
+}
+
+impl<T> Default for HeapRanges<T> {
+    fn default() -> Self {
+        Self { slots: Vec::new(), occupied: Vec::new() }
+    }
+}
 
 /// Whether the heap buffer pass runs once a frame for each view heap a list
 /// binds, not once for all of them, and a list holds each heap's table of
@@ -609,55 +617,123 @@ fn sweep_per_heap() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_SWEEP_PER_HEAP").is_some_and(|v| v == "1"))
 }
 
+type BufferLook = Option<(crate::host::aside::Refresh, bool)>;
+
 /// What the heap buffer pass keeps of a view heap, on the heap
 /// ([`crate::descriptor::host::HostHeap`]), so that a heap made where one was
 /// let go starts afresh (codec-d/cool_fox c64fc9b4).
+#[derive(Default)]
 pub(crate) struct BufferSweep {
     passes: u64,
     ranges: HeapRanges<std::sync::Arc<crate::shadow::Shadow>>,
+    looks: Vec<std::sync::Mutex<Vec<BufferLook>>>,
     // Last refresh frame and covered interval for throttled, unwatched copies.
     unwatched: std::collections::HashMap<u64, (u64, u64, u64)>,
 }
 
-impl Default for BufferSweep {
-    fn default() -> Self {
-        Self { passes: 0, ranges: HeapRanges(Vec::new()), unwatched: Default::default() }
+/// Visit batches in parallel and apply their results in slot order. Empty
+/// batches keep their capacity; no view or copy is cached in the scratch.
+fn sweep_slots<T: Send>(
+    slots: &[u32],
+    scratch: &mut Vec<std::sync::Mutex<Vec<T>>>,
+    look: impl Fn(u32) -> T + Sync,
+    after: impl Fn(&[u32]) + Sync,
+    mut store: impl FnMut(u32, T),
+) {
+    const CHUNK: usize = 256;
+    let count = slots.len().div_ceil(CHUNK);
+    // Drop any partial results if a worker panics.
+    let mut scratch_here = std::mem::take(scratch);
+    if scratch_here.len() < count {
+        scratch_here.resize_with(count, || std::sync::Mutex::new(Vec::with_capacity(CHUNK)));
     }
+    crate::land::each_view(false, count, &|n| {
+        let first = n * CHUNK;
+        let part = &slots[first..(first + CHUNK).min(slots.len())];
+        scratch_here[n].lock().unwrap_or_else(|e| e.into_inner()).extend(part.iter().copied().map(&look));
+        after(part);
+    });
+    for (part, results) in slots.chunks(CHUNK).zip(scratch_here.iter_mut()) {
+        let results = results.get_mut().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(part.len(), results.len());
+        for (&slot, result) in part.iter().zip(results.drain(..)) {
+            store(slot, result);
+        }
+    }
+    *scratch = scratch_here;
 }
 
 impl<T> HeapRanges<T> {
     fn set(&mut self, slot: u32, range: Option<(T, u64, u64)>) {
         let slot = slot as usize;
-        if range.is_none() && slot >= self.0.len() {
-            return;
+        if slot >= self.slots.len() {
+            if range.is_none() {
+                return;
+            }
+            self.slots.resize_with(slot + 1, || None);
+            self.occupied.resize(slot / 64 + 1, 0);
         }
-        if slot >= self.0.len() {
-            self.0.resize_with(slot + 1, || None);
+        let word = &mut self.occupied[slot / 64];
+        let bit = 1 << (slot % 64);
+        if range.is_some() {
+            *word |= bit;
+        } else {
+            *word &= !bit;
         }
-        self.0[slot] = range;
+        self.slots[slot] = range;
     }
 
-    /// Forgets the slots of one of `parts` parts
-    /// (`HostHeap::buffer_slots_of`).
-    fn forget_part(&mut self, part: u32, parts: u32) {
-        self.0.iter_mut().skip(part as usize).step_by(parts as usize).for_each(|r| *r = None);
+    fn clear(&mut self) {
+        self.slots.clear();
+        self.occupied.clear();
+    }
+
+    /// Visits the occupied slots of one stripe (`HostHeap::buffer_slots_of`).
+    fn forget_part(&mut self, part: u32) {
+        // A stripe repeats at the same bit positions in each word.
+        const STRIPE: u64 = {
+            assert!(HEAP_ROUND > 0 && HEAP_ROUND < 64 && 64 % HEAP_ROUND == 0);
+            u64::MAX / ((1 << HEAP_ROUND) - 1)
+        };
+        let mask = STRIPE << part;
+        for (word, bits) in self.occupied.iter_mut().enumerate() {
+            for slot in Self::occupied_slots(word, *bits & mask) {
+                self.slots[slot] = None;
+            }
+            *bits &= !mask;
+        }
+    }
+
+    fn occupied_slots(word: usize, mut bits: u64) -> impl Iterator<Item = usize> {
+        std::iter::from_fn(move || {
+            if bits == 0 {
+                return None;
+            }
+            let slot = word * 64 + bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            Some(slot)
+        })
     }
 
     fn ranges(&self) -> impl Iterator<Item = &(T, u64, u64)> {
-        self.0.iter().flatten()
+        self.occupied
+            .iter()
+            .enumerate()
+            .flat_map(|(word, &bits)| Self::occupied_slots(word, bits))
+            .map(|slot| self.slots[slot].as_ref().unwrap())
     }
 }
 
 #[cfg(test)]
 mod heap_range_tests {
-    use super::{HEAP_ROUND, HeapRanges};
+    use super::{HEAP_ROUND, HeapRanges, sweep_slots};
 
     /// Round by round every slot is looked at again once, whatever was
     /// written between, and what a slot holds is what was found last.
     #[test]
     fn every_slot_is_looked_at_again_in_a_round() {
         const SLOTS: u32 = 1000;
-        let mut ranges = HeapRanges(Vec::new());
+        let mut ranges = HeapRanges::default();
         ranges.set(7, None);
         assert_eq!(ranges.ranges().count(), 0);
         for slot in (0..SLOTS).step_by(3) {
@@ -666,9 +742,9 @@ mod heap_range_tests {
         let parts = HEAP_ROUND as u32;
         for pass in 1..=HEAP_ROUND {
             let part = (pass % HEAP_ROUND) as u32;
-            ranges.forget_part(part, parts);
+            ranges.forget_part(part);
             for slot in (0..SLOTS).step_by(3).filter(|slot| slot % parts == part) {
-                assert!(ranges.0[slot as usize].is_none(), "slot {slot} not forgotten");
+                assert!(ranges.slots[slot as usize].is_none(), "slot {slot} not forgotten");
                 ranges.set(slot, Some(((), pass, pass)));
             }
             assert_eq!(ranges.ranges().count(), SLOTS.div_ceil(3) as usize);
@@ -678,23 +754,98 @@ mod heap_range_tests {
         assert_eq!(ranges.ranges().count(), SLOTS.div_ceil(3) as usize - 1);
     }
 
-    /// The spans of 4,400 copies from the ranges of 72,000 slots, as a pass
-    /// makes them, by slot and from the table they were in. Run with
-    /// `--ignored --nocapture`.
+    #[test]
+    fn sparse_ranges_keep_slot_order_and_drop_forgotten_slots() {
+        let mut ranges = HeapRanges::default();
+        for slot in [16_001, 63, 64, 127, 1] {
+            ranges.set(slot, Some((slot, 0, 1)));
+        }
+        let items = |ranges: &HeapRanges<u32>| ranges.ranges().map(|r| r.0).collect::<Vec<_>>();
+        assert_eq!(items(&ranges), [1, 63, 64, 127, 16_001]);
+        ranges.forget_part(1);
+        ranges.set(127, None);
+        assert_eq!(items(&ranges), [63, 64]);
+        ranges.clear();
+        ranges.set(65, Some((65, 0, 1)));
+        assert_eq!(items(&ranges), [65]);
+    }
+
+    #[test]
+    fn sweep_reuses_batches_without_replaying_old_results() {
+        let mut scratch = Vec::new();
+        let mut ranges = HeapRanges::default();
+        let slots: Vec<u32> = (0..513).map(|i| i * 3).collect();
+        sweep_slots(&slots, &mut scratch, |i| Some((i, 1, 2)), |_| {}, |slot, range| ranges.set(slot, range));
+        assert!(ranges.ranges().map(|r| r.0).eq(slots.iter().copied()));
+        sweep_slots(&[3, 6, 1536], &mut scratch, |i| (i == 6).then_some((i, 4, 5)), |_| {}, |slot, range| ranges.set(slot, range));
+        assert!(ranges.ranges().map(|r| r.0).eq(slots.iter().copied().filter(|&i| i != 3 && i != 1536)));
+        assert_eq!(ranges.ranges().find(|r| r.0 == 6), Some(&(6, 4, 5)));
+    }
+
+    /// Allocation and handoff cost for a 32K-slot sweep without driver calls.
+    #[test]
+    #[ignore]
+    fn sweep_result_buffers() {
+        use std::sync::OnceLock;
+        use std::time::Instant;
+        let slots: Vec<u32> = (0..32_000).map(|i| i * 7).collect();
+        let look = |i: u32| (i % 3 != 0).then_some((i, u64::from(i), u64::from(i) + 32));
+        let fold = |sum: &mut u64, slot: u32, result: Option<(u32, u64, u64)>| {
+            *sum += u64::from(slot) + result.map_or(0, |r| u64::from(r.0) ^ r.2);
+        };
+        let mut old = || {
+            let parts: Vec<&[u32]> = slots.chunks(256).collect();
+            let results: Vec<OnceLock<Vec<_>>> = parts.iter().map(|_| OnceLock::new()).collect();
+            crate::land::each_view(false, parts.len(), &|n| {
+                let _ = results[n].set(parts[n].iter().map(|&slot| (slot, look(slot))).collect());
+            });
+            let mut sum = 0;
+            for (slot, result) in results.into_iter().filter_map(OnceLock::into_inner).flatten() {
+                fold(&mut sum, slot, result);
+            }
+            sum
+        };
+        let mut scratch = Vec::new();
+        let mut reused = || {
+            let mut sum = 0;
+            sweep_slots(&slots, &mut scratch, look, |_| {}, |slot, result| fold(&mut sum, slot, result));
+            sum
+        };
+        let wanted = old();
+        assert_eq!(reused(), wanted);
+        let mut times = [[0; 2]; 15];
+        for (n, pair) in times.iter_mut().enumerate() {
+            for i in [n % 2, 1 - n % 2] {
+                let work: &mut dyn FnMut() -> u64 = if i == 0 { &mut old } else { &mut reused };
+                let now = Instant::now();
+                assert_eq!(std::hint::black_box(work()), wanted);
+                pair[i] = now.elapsed().as_micros();
+            }
+        }
+        let median = |i| {
+            let mut t = times.map(|pair| pair[i]);
+            t.sort_unstable();
+            t[t.len() / 2]
+        };
+        println!("32K slot results, median: {} us allocated per sweep, {} us reused", median(0), median(1));
+    }
+
+    /// Compare span planning across 72,000 views placed sparsely in a heap.
+    /// Run with `--ignored --nocapture`.
     #[test]
     #[ignore]
     fn spans_of_a_pass() {
         use std::collections::HashMap;
         use std::sync::Arc;
         let copies: Vec<Arc<u64>> = (0..4400).map(Arc::new).collect();
-        let (mut table, mut slots) = (HashMap::new(), HeapRanges(Vec::new()));
-        for slot in 0..72_000u32 {
-            let copy = &copies[slot as usize * 7919 % 4400];
-            table.insert(slot, (copy.clone(), u64::from(slot), u64::from(slot) + 64));
+        let mut slots = HeapRanges::default();
+        for view in 0..72_000u32 {
+            let slot = view * 11;
+            let copy = &copies[view as usize * 7919 % 4400];
             slots.set(slot, Some((copy.clone(), u64::from(slot), u64::from(slot) + 64)));
         }
-        fn join<S: std::hash::BuildHasher + Default>(ranges: &mut dyn Iterator<Item = &(Arc<u64>, u64, u64)>) -> usize {
-            let mut spans: HashMap<usize, (Arc<u64>, u64, u64), S> = HashMap::default();
+        fn join<'a>(ranges: impl Iterator<Item = &'a (Arc<u64>, u64, u64)>) -> usize {
+            let mut spans: crate::host::ByCopy<(Arc<u64>, u64, u64)> = HashMap::default();
             for (copy, from, to) in ranges {
                 let span = spans.entry(Arc::as_ptr(copy) as usize).or_insert_with(|| (copy.clone(), *from, *to));
                 span.1 = span.1.min(*from);
@@ -703,7 +854,7 @@ mod heap_range_tests {
             spans.len()
         }
         let best = |f: &mut dyn FnMut() -> usize| {
-            (0..30)
+            (0..15)
                 .map(|_| {
                     let t = std::time::Instant::now();
                     assert_eq!(f(), 4400);
@@ -712,9 +863,9 @@ mod heap_range_tests {
                 .fold(f64::MAX, f64::min)
         };
         println!(
-            "{:.2} ms from the table, {:.2} ms by slot",
-            best(&mut || join::<std::hash::RandomState>(&mut table.values())),
-            best(&mut || join::<std::hash::BuildHasherDefault<crate::host::AddressHash>>(&mut slots.ranges())),
+            "{:.2} ms scanning slots, {:.2} ms visiting occupied slots",
+            best(&mut || join(slots.slots.iter().flatten())),
+            best(&mut || join(slots.ranges())),
         );
     }
 }
@@ -865,28 +1016,25 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     // released resource goes stale without a write, and a slot written
     // before its memory had a host copy is only made then.
     let mut kept = host.buffer_sweep.lock().unwrap_or_else(|e| e.into_inner());
-    let BufferSweep { passes, ranges, unwatched } = &mut *kept;
-    let changed = host.buffer_changes();
-    let all = *passes == 0 || (*passes % HEAP_ROUND == 0 && !heap_spread());
-    let slots = if all {
-        ranges.0.clear();
-        host.buffer_slots()
-    } else if heap_spread() {
-        // The written ones, and this pass's part of the others.
-        let (part, parts) = ((*passes % HEAP_ROUND) as u32, HEAP_ROUND as u32);
-        ranges.forget_part(part, parts);
-        let mut slots = host.buffer_slots_of::<{ HEAP_ROUND as u32 }>(part);
-        slots.extend(changed);
-        slots
-    } else {
-        changed
-    };
+    let BufferSweep { passes, ranges, looks, unwatched } = &mut *kept;
+    let spread = heap_spread();
+    let all = *passes == 0 || (*passes % HEAP_ROUND == 0 && !spread);
+    let mut stripe = None;
+    if all {
+        ranges.clear();
+    } else if spread {
+        let part = (*passes % HEAP_ROUND) as u32;
+        ranges.forget_part(part);
+        stripe = Some(part);
+    }
+    let slots = host.buffer_sweep_slots::<{ HEAP_ROUND as u32 }>(all, stripe);
     *passes += 1;
     // Whether the device was there before the pass: a view that removes
     // it is named below.
     static GONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     let alive = !GONE.load(Ordering::Relaxed) && crate::descriptor::host::device_removed().is_none();
     let mut unordered = Vec::new();
+    let picked = crate::picked::on();
     /// The title's heap, for the threads that look.
     struct Shared<'a>(&'a crate::descriptor::Heap);
     // SAFETY: a heap is free-threaded (its methods are called by any thread of
@@ -913,21 +1061,16 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         if host.shows(index, &shadow.buffer) == Some(false) {
             HEAP_VIEWS_ELSEWHERE.fetch_add(1, Ordering::Relaxed);
         }
-        let written = crate::picked::on() && view_kind(&view) == Some(ResourceType::Uav);
+        let written = picked && view_kind(&view) == Some(ResourceType::Uav);
         Some(((shadow, address, address + len), written))
     };
-    // Some slots at a time, on several threads.
-    const AT_A_TIME: usize = 256;
-    let parts: Vec<&[u32]> = slots.chunks(AT_A_TIME).collect();
-    let found: Vec<std::sync::OnceLock<Vec<_>>> = parts.iter().map(|_| Default::default()).collect();
-    crate::land::each_view(false, parts.len(), &|n| {
-        let looked: Vec<_> = parts[n].iter().map(|&index| (index, look(index))).collect();
+    let after = |part: &[u32]| {
         // (After each piece while the device lives: a cheap query.)
         if alive
             && let Some(why) = crate::descriptor::host::device_removed()
             && !GONE.swap(true, Ordering::Relaxed)
         {
-            let last: Vec<String> = parts[n]
+            let last: Vec<String> = part
                 .iter()
                 .filter_map(|&i| crate::descriptor::view(heap.handle(i)?).map(|v| format!("{i}: {v:?}")))
                 .map(|s| s.chars().take(200).collect())
@@ -935,9 +1078,8 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
             tracing::error!(why, "the host device went while buffer views of the heap were made; perhaps one of: {last:#?}");
             crate::host::log_removal_context();
         }
-        let _ = found[n].set(looked);
-    });
-    for (index, shows) in found.into_iter().filter_map(std::sync::OnceLock::into_inner).flatten() {
+    };
+    sweep_slots(&slots, looks, look, after, |index, shows| {
         let range = shows.map(|(range, written)| {
             if written {
                 unordered.push(range.clone());
@@ -945,8 +1087,8 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
             range
         });
         ranges.set(index, range);
-    }
-    if crate::picked::on() {
+    });
+    if picked {
         crate::picked::shown(unordered, all);
     }
     #[cfg(feature = "diagnostics")]
@@ -962,6 +1104,7 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         span.2 = span.2.max(*to);
     }
     let bytes: u64 = spans.values().map(|s| s.2 - s.1).sum();
+    let copies = spans.len();
     // Memory that is not write-watched is copied whole by every refresh.
     // It was once refreshed only every 120 frames (unmapped pages read
     // one by one cost 14 GB a frame in run 11, before they were
@@ -973,20 +1116,21 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     let every = *EVERY.get_or_init(|| {
         std::env::var("VICTORY_UNWATCHED_FRAMES").ok().and_then(|v| v.parse().ok()).unwrap_or(1)
     });
-    let mut found = Vec::with_capacity(spans.len());
+    let mut found = Vec::with_capacity(copies);
     let mut next_unwatched = std::collections::HashMap::new();
-    for (shadow, from, to) in spans.values() {
+    for (shadow, from, to) in spans.into_values() {
         if every > 1 && shadow.unwatched() {
             let id = shadow.id();
             if let Some(&(last, low, high)) = unwatched.get(&id)
-                && frame >= last && frame - last < every && low <= *from && *to <= high
+                && frame >= last && frame - last < every && low <= from && to <= high
             {
                 next_unwatched.insert(id, (last, low, high));
                 continue;
             }
-            next_unwatched.insert(id, (frame, *from, *to));
+            next_unwatched.insert(id, (frame, from, to));
         }
-        found.push((shadow.clone(), *from, (*to).min(*from + shadow.left(*from))));
+        let end = to.min(from + shadow.left(from));
+        found.push((shadow, from, end));
     }
     *unwatched = next_unwatched;
     drop(kept);
@@ -1005,7 +1149,7 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         tracing::info!(
             slots = slots.len(),
             views,
-            copies = spans.len(),
+            copies,
             mb = bytes >> 20,
             ms = started.elapsed().as_millis(),
             "buffer views of the heap made ready for shaders that pick them by index"
@@ -2266,7 +2410,9 @@ impl State {
         if !*ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_TEXTURES").is_none_or(|v| v != "0")) {
             return;
         }
+        let began = std::time::Instant::now();
         let memory = crate::host::host().and_then(|h| h.video_memory());
+        let vram_budget = memory.map(|[budget, ..]| budget);
         // `VICTORY_TEXTURE_STAGE_MB` sets it: a backlog of tens of thousands of
         // textures (a scene's first minutes) then drains in fewer frames.
         static PER_FRAME_MB: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
@@ -2276,7 +2422,7 @@ impl State {
         let per_frame = match asked {
             Some(mb) => mb << 20,
             None => {
-                let base = staging_budget_per_frame(memory.map(|[budget, ..]| budget));
+                let base = staging_budget_per_frame(vram_budget);
                 // (`VICTORY_RESIDENCY=1` with 32 GiB of RAM or less: 128 MiB.)
                 if crate::residency::limited_host_ram() { base.min(128 << 20) } else { base }
             }
@@ -2371,20 +2517,15 @@ impl State {
             user_data: 0,
             slot: 0,
         };
-        // Also within a time per pass: the pass runs on a thread that
-        // records the frame, and making and staging 192 MB of textures took
-        // 1.6-2.2 s of each of the world's first twenty frames (run 20).
-        // The rest waits for the next frames, as it does past the bytes.
-        static SPAN_MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-        let span = std::time::Duration::from_millis(*SPAN_MS.get_or_init(|| {
-            std::env::var("VICTORY_TEXTURE_STAGE_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(250)
-        }));
-        // A backlog (a scene's first minutes: 22,000 slots due, 2-3 minutes of black
-        // surfaces at 192 MB a frame) gets three times the bytes and the time until it
-        // drains; `VICTORY_TEXTURE_CATCHUP=0` keeps the plain budget.
-        static CATCHUP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let catchup = *CATCHUP.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_CATCHUP").is_none_or(|v| v != "0"));
-        let (per_frame, span) = if catchup && on_time >= 1024 { (per_frame * 3, span * 3) } else { (per_frame, span) };
+        // The sweep runs on a command recording thread. On small budgets,
+        // carrying the backlog into later frames is cheaper than spending
+        // hundreds of milliseconds of a frame trying to catch up.
+        static SPAN_MS: std::sync::LazyLock<Option<u64>> = std::sync::LazyLock::new(|| {
+            std::env::var("VICTORY_TEXTURE_STAGE_MS").ok().and_then(|v| v.trim().parse().ok())
+        });
+        static CATCHUP: std::sync::LazyLock<Option<bool>> =
+            std::sync::LazyLock::new(|| std::env::var_os("VICTORY_TEXTURE_CATCHUP").map(|v| v != "0"));
+        let (per_frame, span) = texture_streaming_limits(vram_budget, per_frame, *SPAN_MS, *CATCHUP, on_time);
         // A run made early (`State::early_textures`) has a budget of its
         // own: its bytes on top of what the frame has spent so far.
         // (Not `most`: that is the longest wait between looks, used below.)
@@ -2409,11 +2550,17 @@ impl State {
                 crate::texture::live_staging_bytes(),
             )
         };
-        let began = std::time::Instant::now();
+        // Preserve the bake's dedicated upload window. Ordinary prefetch
+        // counts queue discovery too, but gets one attempt to avoid starving
+        // if discovery alone exhausts its budget.
+        let began = if required { std::time::Instant::now() } else { began };
         BAKE_SERVED.store(0, Ordering::Relaxed);
         let mut served = true;
-        for (index, write) in due {
-            if SPENT.load(Ordering::Relaxed) >= bytes_at_most || began.elapsed() > span {
+        for (attempt, (index, write)) in due.into_iter().enumerate() {
+            if SPENT.load(Ordering::Relaxed) >= bytes_at_most
+                || span.is_zero()
+                || ((required || attempt > 0) && began.elapsed() >= span)
+            {
                 served = false;
                 break;
             }
@@ -2898,19 +3045,31 @@ impl State {
             Role::Radiance => RADIANCE,
             Role::Air => AIR,
         };
-        let image = entry(ResourceType::Uav, at);
-        let depth = match role {
-            Role::Resolve => entry(ResourceType::Srv, DEPTH),
-            Role::Radiance | Role::Air => image,
-        };
-        let (Some((of, image)), Some((seen, depth))) = (image, depth) else {
-            once!(?role, "no stand-in for the indirect light: other tables");
+        let Some((of, image, _)) = entry(ResourceType::Uav, at) else {
+            once!(?role, "no stand-in for the indirect light: no output view");
             return false;
+        };
+        let depth = if role == Role::Resolve {
+            let depth = DEPTH.into_iter().find_map(|at| {
+                let (seen, depth, format) = entry(ResourceType::Srv, at)?;
+                if (seen.Width, seen.Height) != (of.Width, of.Height) {
+                    return None;
+                }
+                once!(?at, ?format, "indirect light uses a floating-point depth view");
+                Some(depth)
+            });
+            let Some(depth) = depth else {
+                once!(?role, "no stand-in for the indirect light: no matching depth-plane view");
+                return false;
+            };
+            Some(depth)
+        } else {
+            None
         };
         // (R32_UINT holding R9G9B9E5; R11G11B10_FLOAT.)
         let format = if role == Role::Resolve { 42 } else { 26 };
         let volume = of.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
-        if of.Format.0 != format || (seen.Width, seen.Height) != (of.Width, of.Height) || volume != (role == Role::Air) {
+        if of.Format.0 != format || volume != (role == Role::Air) {
             once!(?role, format = of.Format.0, "no stand-in for the indirect light: another image");
             return false;
         }
@@ -2932,7 +3091,7 @@ impl State {
         compute: bool,
         kind: ResourceType,
         (slot, offset): (u8, u32),
-    ) -> Option<(D3D12_RESOURCE_DESC, D3D12_GPU_DESCRIPTOR_HANDLE)> {
+    ) -> Option<(D3D12_RESOURCE_DESC, D3D12_GPU_DESCRIPTOR_HANDLE, Option<u32>)> {
         let heap = (self.heaps[0] != 0).then(|| crate::descriptor::heap(self.heaps[0] as This).host()).flatten()?;
         t.used.iter().find(|u| {
             u.kind == kind && u.root == RootType::Table && (u.slot, u.table_offset_dwords) == (slot, offset)
@@ -2940,8 +3099,9 @@ impl State {
         let Some(Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
             return None;
         };
-        let resource = match crate::descriptor::view(table + u64::from(offset) * 4)? {
-            View::Shader(r, _) | View::Unordered(r, ..) => r,
+        let (resource, format) = match (kind, crate::descriptor::view(table + u64::from(offset) * 4)?) {
+            (ResourceType::Srv, View::Shader(r, Some(words))) if crate::ambient::depth_view(&words) => (r, Some(words[0])),
+            (ResourceType::Uav, View::Unordered(r, ..)) => (r, None),
             _ => return None,
         };
         let start = match self.ambient_tables.iter().find(|m| m.0 == slot) {
@@ -2951,7 +3111,7 @@ impl State {
         let host = crate::resource::host_resource(resource as This)?;
         // SAFETY: a live resource.
         let desc = unsafe { host.GetDesc() };
-        Some((desc, heap.gpu_handle((start + offset * 4) / 32)))
+        Some((desc, heap.gpu_handle((start + offset * 4) / 32), format))
     }
 
     /// The place in the bound view heap of the view a shader of the bound
@@ -4693,31 +4853,49 @@ fn frame_ms(frame: u64, now: u64) -> u64 {
     (last.2 as u64).max(1)
 }
 
+const LOW_VRAM_BUDGET: u64 = 8 << 30;
+
 /// Per-frame texture staging byte budget scaled from the adapter's local VRAM
 /// budget (`None` keeps the 192 MiB 12 GiB baseline).
 fn staging_budget_per_frame(vram_budget: Option<u64>) -> u64 {
     const GIB: u64 = 1 << 30;
     const MIB: u64 = 1 << 20;
     match vram_budget {
-        Some(budget) if budget <= 6 * GIB => 96 * MIB,
+        Some(budget) if (1..=LOW_VRAM_BUDGET).contains(&budget) => 96 * MIB,
         Some(budget) if budget >= 20 * GIB => 384 * MIB,
         Some(budget) if budget > 12 * GIB => 256 * MIB,
         _ => 192 * MIB,
     }
 }
 
+/// Backlog catch-up is opt-in on adapters with at most 8 GiB of local
+/// budget. Explicit time limits are never multiplied by the backlog.
+fn texture_streaming_limits(
+    vram_budget: Option<u64>,
+    bytes: u64,
+    span_ms: Option<u64>,
+    catchup: Option<bool>,
+    due: usize,
+) -> (u64, std::time::Duration) {
+    let limited = vram_budget.is_some_and(|budget| (1..=LOW_VRAM_BUDGET).contains(&budget));
+    let boost = if catchup.unwrap_or(!limited) && due >= 1024 { 3 } else { 1 };
+    let default_ms = if limited { 6 } else { 250 };
+    (bytes.saturating_mul(boost), std::time::Duration::from_millis(span_ms.unwrap_or(default_ms * boost)))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::staging_budget_per_frame;
+    use super::{staging_budget_per_frame, texture_streaming_limits};
+    use std::time::Duration;
 
     #[test]
-    fn staging_budget_scales_with_vram_budget() {
+    fn texture_streaming_staging_budget_scales_with_vram_budget() {
         const GIB: u64 = 1 << 30;
         const MIB: u64 = 1 << 20;
         assert_eq!(staging_budget_per_frame(None), 192 * MIB);
         assert_eq!(staging_budget_per_frame(Some(4 * GIB)), 96 * MIB);
         assert_eq!(staging_budget_per_frame(Some(6 * GIB)), 96 * MIB);
-        assert_eq!(staging_budget_per_frame(Some(8 * GIB)), 192 * MIB);
+        assert_eq!(staging_budget_per_frame(Some(8 * GIB)), 96 * MIB);
         assert_eq!(staging_budget_per_frame(Some(12 * GIB)), 192 * MIB);
         assert_eq!(staging_budget_per_frame(Some(13 * GIB)), 256 * MIB);
         assert_eq!(staging_budget_per_frame(Some(14 * GIB)), 256 * MIB);
@@ -4725,6 +4903,22 @@ mod tests {
         assert_eq!(staging_budget_per_frame(Some(20 * GIB)), 384 * MIB);
         assert_eq!(staging_budget_per_frame(Some(24 * GIB)), 384 * MIB);
         assert_eq!(staging_budget_per_frame(Some(32 * GIB)), 384 * MIB);
+    }
+
+    #[test]
+    fn texture_streaming_backlog_stays_bounded_on_small_adapters() {
+        let budget = Some(8 << 30);
+        let bytes = staging_budget_per_frame(budget);
+        let backlog = 22_000;
+        assert_eq!(texture_streaming_limits(budget, bytes, None, None, backlog), (bytes, Duration::from_millis(6)));
+        assert_eq!(
+            texture_streaming_limits(budget, bytes, Some(4), Some(true), backlog),
+            (3 * bytes, Duration::from_millis(4))
+        );
+        assert_eq!(
+            texture_streaming_limits(Some(24 << 30), bytes, None, None, backlog),
+            (3 * bytes, Duration::from_millis(750))
+        );
     }
 }
 

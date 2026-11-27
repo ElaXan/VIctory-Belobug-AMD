@@ -1093,9 +1093,6 @@ struct Views {
     /// Entries naming each resource.
     by_resource: std::collections::BTreeMap<usize, Vec<u32>>,
     free: Vec<u32>,
-    /// The shapes of views of placed memory, and where each is.
-    shapes: Vec<Shape>,
-    shape_index: std::collections::BTreeMap<Shape, u32>,
 }
 
 /// Read far more often than written: every slot a draw reads through a
@@ -1107,8 +1104,6 @@ static VIEWS: std::sync::RwLock<Views> = std::sync::RwLock::new(Views {
     index: std::collections::BTreeMap::new(),
     by_resource: std::collections::BTreeMap::new(),
     free: Vec::new(),
-    shapes: Vec::new(),
-    shape_index: std::collections::BTreeMap::new(),
 });
 pub(crate) const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
 
@@ -1134,6 +1129,57 @@ const SHAPES: usize = 1 << (62 - PLACED_ADDRESS_BITS);
 /// access, the resource description, and the view's words but the two that
 /// hold the address (10 and 11).
 type Shape = (bool, [u32; 14], [u32; 14]);
+
+const SHAPES_PER_CHUNK: usize = 1024;
+type ShapeCell = std::sync::OnceLock<Shape>;
+type ShapeChunk = Box<[ShapeCell]>;
+
+/// Placed shapes have no resource references. Once published, a shape's
+/// number and contents never change. Only interning needs the index lock;
+/// looking up the shape in a descriptor does not touch the resource table.
+struct PlacedShapes {
+    index: std::sync::RwLock<std::collections::BTreeMap<Shape, u32>>,
+    chunks: [std::sync::OnceLock<ShapeChunk>; SHAPES / SHAPES_PER_CHUNK],
+}
+
+impl PlacedShapes {
+    const fn new() -> Self {
+        Self {
+            index: std::sync::RwLock::new(std::collections::BTreeMap::new()),
+            chunks: [const { std::sync::OnceLock::new() }; SHAPES / SHAPES_PER_CHUNK],
+        }
+    }
+
+    fn get(&self, number: usize) -> Option<&Shape> {
+        let chunk = self.chunks.get(number / SHAPES_PER_CHUNK)?.get()?;
+        chunk[number % SHAPES_PER_CHUNK].get()
+    }
+
+    fn intern(&self, shape: Shape) -> Option<u32> {
+        use std::collections::btree_map::Entry;
+        let known = self.index.read().unwrap_or_else(|e| e.into_inner()).get(&shape).copied();
+        if known.is_some() {
+            return known;
+        }
+        let mut index = self.index.write().unwrap_or_else(|e| e.into_inner());
+        let number = index.len();
+        match index.entry(shape) {
+            Entry::Occupied(entry) => Some(*entry.get()),
+            Entry::Vacant(entry) if number < SHAPES => {
+                let chunk = self.chunks[number / SHAPES_PER_CHUNK]
+                    .get_or_init(|| (0..SHAPES_PER_CHUNK).map(|_| ShapeCell::new()).collect());
+                // The shape must be visible before its index can be returned
+                // to a writer of descriptor records.
+                assert!(chunk[number % SHAPES_PER_CHUNK].set(*entry.key()).is_ok());
+                entry.insert(number as u32);
+                Some(number as u32)
+            }
+            Entry::Vacant(_) => None,
+        }
+    }
+}
+
+static PLACED_SHAPES: PlacedShapes = PlacedShapes::new();
 
 /// Whether constant buffer views and views of placed memory are named whole
 /// in their records ([`Views`]). On by default; `VICTORY_VIEW_INLINE=0`
@@ -1201,34 +1247,19 @@ fn placed_words(shape: u32, address: u64) -> [u32; 2] {
     kind_words(PLACED, u64::from(shape) << PLACED_ADDRESS_BITS | address)
 }
 
+/// The view of placed memory [`placed_words`] named.
+fn placed_of(shapes: &PlacedShapes, i: u32, generation: u32) -> Option<View> {
+    let payload = payload(i, generation);
+    let address = payload & ((1 << PLACED_ADDRESS_BITS) - 1);
+    let (unordered, resource, rest) = shapes.get((payload >> PLACED_ADDRESS_BITS) as usize)?;
+    let mut desc = [0u32; 16];
+    desc[..10].copy_from_slice(&rest[..10]);
+    (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
+    desc[12..].copy_from_slice(&rest[10..]);
+    Some(View::Placed(*unordered, *resource, desc))
+}
+
 impl Views {
-    /// The number of `shape`, a new one if it is not there yet; `None` when
-    /// the shapes are full (the view is then a table entry).
-    fn shape(&mut self, shape: Shape) -> Option<u32> {
-        if let Some(&at) = self.shape_index.get(&shape) {
-            return Some(at);
-        }
-        if self.shapes.len() >= SHAPES {
-            return None;
-        }
-        let at = self.shapes.len() as u32;
-        self.shapes.push(shape);
-        self.shape_index.insert(shape, at);
-        Some(at)
-    }
-
-    /// The view of placed memory [`placed_words`] named.
-    fn placed_of(&self, i: u32, generation: u32) -> Option<View> {
-        let payload = payload(i, generation);
-        let address = payload & ((1 << PLACED_ADDRESS_BITS) - 1);
-        let &(unordered, resource, rest) = self.shapes.get((payload >> PLACED_ADDRESS_BITS) as usize)?;
-        let mut desc = [0u32; 16];
-        desc[..10].copy_from_slice(&rest[..10]);
-        (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
-        desc[12..].copy_from_slice(&rest[10..]);
-        Some(View::Placed(unordered, resource, desc))
-    }
-
     /// The record words of `view` as a table entry, if it has one.
     fn entry_of(&self, view: &View) -> Option<[u32; 2]> {
         let &i = self.index.get(view)?;
@@ -1276,14 +1307,11 @@ fn words_for(view: View) -> [u32; 2] {
             }
             View::Placed(unordered, resource, desc) => {
                 let (shape, address) = shape_of(*unordered, resource, desc);
-                if address >> PLACED_ADDRESS_BITS == 0 {
-                    // Nearly every placed view has a shape seen before.
-                    let known = views_read().shape_index.get(&shape).copied();
-                    let shape = known.or_else(|| views_write().shape(shape));
-                    if let Some(shape) = shape {
-                        NAMED_WHOLE[1].fetch_add(1, Relaxed);
-                        return placed_words(shape, address);
-                    }
+                if address >> PLACED_ADDRESS_BITS == 0
+                    && let Some(shape) = PLACED_SHAPES.intern(shape)
+                {
+                    NAMED_WHOLE[1].fetch_add(1, Relaxed);
+                    return placed_words(shape, address);
                 }
             }
             _ => {}
@@ -1315,6 +1343,7 @@ fn views_write() -> std::sync::RwLockWriteGuard<'static, Views> {
 #[cfg(all(windows, feature = "diagnostics"))]
 pub(crate) fn views_kept() -> [u64; 8] {
     use std::sync::atomic::Ordering::Relaxed;
+    let shapes = PLACED_SHAPES.index.read().unwrap_or_else(|e| e.into_inner()).len();
     let views = views_read();
     let each = size_of::<(View, u32)>() as u64;
     let shape = size_of::<Shape>() as u64;
@@ -1331,11 +1360,12 @@ pub(crate) fn views_kept() -> [u64; 8] {
         views.free.len() as u64,
         views.list.capacity() as u64 * each
             + views.index.len() as u64 * each * 3 / 2
-            + views.shapes.capacity() as u64 * shape
-            + views.shape_index.len() as u64 * shape * 3 / 2,
+            + size_of_val(&PLACED_SHAPES.chunks) as u64
+            + (shapes.next_multiple_of(SHAPES_PER_CHUNK) * size_of::<ShapeCell>()) as u64
+            + shapes as u64 * shape * 3 / 2,
         constants,
         placed,
-        views.shapes.len() as u64,
+        shapes as u64,
         NAMED_WHOLE[0].load(Relaxed),
         NAMED_WHOLE[1].load(Relaxed),
     ]
@@ -1503,7 +1533,7 @@ fn view_at(i: u32, generation: u32) -> Option<View> {
             (*current == generation).then(|| view.clone())
         }
         CONSTANT => Some(constant_of(i, generation)),
-        PLACED => views_read().placed_of(i, generation),
+        PLACED => placed_of(&PLACED_SHAPES, i, generation),
         _ => None,
     }
 }
@@ -1993,7 +2023,7 @@ mod tests {
             _ => false,
         };
         let entries = || VIEWS.read().unwrap().list.iter().filter(|(v, _)| mine(v)).count();
-        let shapes = || VIEWS.read().unwrap().shapes.iter().filter(|s| s.1 == resource).count();
+        let shapes = || PLACED_SHAPES.index.read().unwrap().keys().filter(|s| s.1 == resource).count();
         for n in 0..20_000u64 {
             let address = 0x6_0000_0000 + n * 0x100;
             create_cbv(null, &[address as u32, (address >> 32) as u32, 512, 0], at);
@@ -2024,6 +2054,76 @@ mod tests {
         assert_eq!(words(at), words(other.as_ptr() as u64));
         create_cbv(null, &[0x140, 6, 512, 0], other.as_ptr() as u64);
         assert_ne!(words(at), words(other.as_ptr() as u64));
+    }
+
+    #[test]
+    fn placed_records_decode_across_shape_chunks() {
+        let shapes = PlacedShapes::new();
+        let address = 0xab_cdef_0123u64;
+        let view = |i| {
+            let mut desc = [i ^ 42; 16];
+            (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
+            View::Placed(i % 2 == 0, [i; 14], desc)
+        };
+        for number in 0..=SHAPES_PER_CHUNK as u32 {
+            let View::Placed(unordered, resource, desc) = view(number) else { unreachable!() };
+            let (shape, address) = shape_of(unordered, &resource, &desc);
+            let registered = shapes.intern(shape).unwrap();
+            let [low, high] = placed_words(registered, address);
+            assert_eq!(placed_of(&shapes, low, high), Some(view(number)));
+        }
+        // The last chunk exists, but an unregistered entry is still invalid.
+        let [low, high] = placed_words(SHAPES_PER_CHUNK as u32 + 1, address);
+        assert_eq!(placed_of(&shapes, low, high), None);
+        // The earlier chunk still decodes after publishing into the next.
+        let number = SHAPES_PER_CHUNK as u32 - 1;
+        let [low, high] = placed_words(number, address);
+        assert_eq!(placed_of(&shapes, low, high), Some(view(number)));
+    }
+
+    /// Isolates immutable shape lookup, without mirroring native descriptors.
+    #[test]
+    #[ignore]
+    fn placed_shape_reads_on_four_workers() {
+        use std::sync::{Barrier, RwLock};
+        use std::time::Instant;
+        const COUNT: usize = 8192;
+        let shapes = PlacedShapes::new();
+        let old = RwLock::new((0..COUNT).map(|i| (false, [i as u32; 14], [0; 14])).collect::<Vec<Shape>>());
+        for &shape in old.read().unwrap().iter() {
+            shapes.intern(shape).unwrap();
+        }
+
+        fn time(lookup: impl Fn(usize) -> u32 + Sync) -> (u128, u64) {
+            let ready = Barrier::new(5);
+            std::thread::scope(|scope| {
+                let jobs: Vec<_> = (0..4).map(|worker| {
+                    let (ready, lookup) = (&ready, &lookup);
+                    scope.spawn(move || {
+                        ready.wait();
+                        (0..30_000)
+                            .map(|i| (i * 7919 + worker * 127) % COUNT)
+                            .map(|i| u64::from(std::hint::black_box(lookup(i))))
+                            .sum::<u64>()
+                    })
+                }).collect();
+                let start = Instant::now();
+                ready.wait();
+                let sum = jobs.into_iter().map(|job| job.join().unwrap()).sum();
+                (start.elapsed().as_micros(), sum)
+            })
+        }
+        let mut old_times = [0; 5];
+        let mut new_times = [0; 5];
+        for (old_time, new_time) in old_times.iter_mut().zip(&mut new_times) {
+            let (locked_us, before) = time(|i| old.read().unwrap()[i].1[0]);
+            let (published_us, after) = time(|i| shapes.get(i).unwrap().1[0]);
+            assert_eq!(before, after);
+            (*old_time, *new_time) = (locked_us, published_us);
+        }
+        old_times.sort_unstable();
+        new_times.sort_unstable();
+        println!("120K shape reads, four readers: {} us registry lock, {} us published chunks", old_times[2], new_times[2]);
     }
 
     /// A released resource's views go stale; the same view of a new

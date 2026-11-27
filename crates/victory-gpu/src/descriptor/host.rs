@@ -47,35 +47,36 @@ impl Slots {
         }
     }
 
-    /// The set slots selected by the same mask in each 64-slot word, in order.
-    fn all(&self, mask: u64) -> Vec<u32> {
+    #[cfg(test)]
+    /// The set slots, in order.
+    fn all(&self) -> Vec<u32> {
         let mut out = Vec::new();
         for (n, bits) in self.0.iter().enumerate() {
-            Self::of(n, bits.load(std::sync::atomic::Ordering::Acquire) & mask, &mut out);
+            Self::of(n, bits.load(std::sync::atomic::Ordering::Acquire), &mut out);
         }
         out
     }
 
-    /// One part of a round-robin scan. The pattern repeats at every word boundary.
-    fn part<const PARTS: u32>(&self, part: u32) -> Vec<u32> {
-        const { assert!(PARTS > 0 && u64::BITS % PARTS == 0) };
-        if part >= PARTS {
-            return Vec::new();
-        }
-        let mask = (part..u64::BITS)
-            .step_by(PARTS as usize)
-            .fold(0, |mask, bit| mask | (1 << bit));
-        self.all(mask)
-    }
-
-    /// All of them, and none is left.
-    fn take(&self) -> Vec<u32> {
+    /// Drains changes while taking a full or striped snapshot of live slots.
+    /// A changed slot outside the live set still needs a look (e.g. a
+    /// removal), except when the caller has cleared all cached ranges.
+    fn sweep<const PARTS: u32>(&self, changed: &Self, full: bool, part: Option<u32>) -> Vec<u32> {
         use std::sync::atomic::Ordering::{AcqRel, Acquire};
+        const { assert!(PARTS > 0 && u64::BITS % PARTS == 0) };
+        let mask = if full {
+            u64::MAX
+        } else {
+            part.filter(|&p| p < PARTS).map_or(0, |p| {
+                (p..u64::BITS).step_by(PARTS as usize).fold(0, |mask, bit| mask | (1 << bit))
+            })
+        };
         let mut out = Vec::new();
-        for (n, bits) in self.0.iter().enumerate() {
-            if bits.load(Acquire) != 0 {
-                Self::of(n, bits.swap(0, AcqRel), &mut out);
-            }
+        for (n, (live, changed)) in self.0.iter().zip(&changed.0).enumerate() {
+            // A writer publishes the live bit before setting the changed
+            // bit. Take changes first; later marks remain for the next pass.
+            let changed = if changed.load(Acquire) == 0 { 0 } else { changed.swap(0, AcqRel) };
+            let live = if mask == 0 { 0 } else { live.load(Acquire) & mask };
+            Self::of(n, if full { live } else { live | changed }, &mut out);
         }
         out
     }
@@ -658,14 +659,13 @@ impl Spans {
     /// end where the next one starts: the last span that starts before
     /// `start`, if it reaches past it at full size, and every span that
     /// starts inside.
-    fn overlapping(&self, start: u64, end: u64) -> Vec<u64> {
+    fn overlapping(&self, start: u64, end: u64) -> impl Iterator<Item = (&u64, &(u64, std::collections::BTreeSet<u32>))> {
         let before = self
             .by_start
             .range(..start)
             .next_back()
-            .filter(|(_, span)| span.0 > start)
-            .map(|(at, _)| *at);
-        before.into_iter().chain(self.by_start.range(start..end).map(|(at, _)| *at)).collect()
+            .filter(|(_, span)| span.0 > start);
+        before.into_iter().chain(self.by_start.range(start..end))
     }
 
     /// Slot `index` holds a view of a texture in `[start, end)`. `newer`:
@@ -690,7 +690,7 @@ impl Spans {
                 .range(start.saturating_sub(HEAD - 1)..start.saturating_add(HEAD))
                 .map(|(at, _)| *at)
                 .collect(),
-            Rule::Overlap | Rule::Never => self.overlapping(start, end),
+            Rule::Overlap | Rule::Never => self.overlapping(start, end).map(|(&at, _)| at).collect(),
         };
         let mut stale = Vec::new();
         for at in clashing {
@@ -771,8 +771,7 @@ impl Spans {
     /// The slots whose texture's memory overlaps `[start, end)`.
     fn slots_in(&self, start: u64, end: u64) -> Vec<u32> {
         self.overlapping(start, end)
-            .iter()
-            .filter_map(|at| self.by_start.get(at))
+            .map(|(_, span)| span)
             .flat_map(|span| span.1.iter().copied())
             .filter(|&slot| self.reaches(slot, start))
             .collect()
@@ -1044,8 +1043,8 @@ impl Queued {
 }
 
 /// Slots due of a [`TextureQueue`], of those looked at before and of the
-/// others: the frame each was written in, the slot and its write's number.
-type Due = [Vec<(u64, u32, u64)>; 2];
+/// others: the slot and its write number.
+type Due = [Vec<(u32, u64)>; 2];
 
 impl TextureQueue {
     fn insert(&mut self, index: u32, waiting: Waiting) {
@@ -1106,36 +1105,71 @@ impl TextureQueue {
     ///   first 3D frames).
     #[cfg(test)]
     fn due(&self, frame: u64, max: usize) -> Vec<(u32, u64)> {
-        Self::in_order(self.all_due(frame), max)
+        Self::in_order(self.scan(frame, max != 0).0, max)
     }
 
-    /// The slots due at `frame`, for [`TextureQueue::in_order`].
-    fn all_due(&self, frame: u64) -> Due {
+    /// Gather candidates and count the backlog in one walk under the heap's
+    /// queue lock. A census-only pass does not allocate candidate lists.
+    fn scan(&self, frame: u64, collect: bool) -> (Due, [u64; 5]) {
         let mut due = Due::default();
-        for (&index, w) in self.slots.iter().filter(|(_, w)| w.due <= frame) {
-            due[usize::from(w.looks == 0 && w.mapped == 0)].push((w.written, index, w.write));
-        }
-        due
-    }
-
-    /// What [`TextureQueue::due`] says of `due` (with nothing held: some
-    /// ten thousand slots are sorted).
-    fn in_order([mut again, mut fresh]: Due, max: usize) -> Vec<(u32, u64)> {
-        // By the number of the write, counted over the run.
-        let newest_first = |a: &(u64, u32, u64), b: &(u64, u32, u64)| b.2.cmp(&a.2);
-        again.sort_unstable_by(newest_first);
-        fresh.sort_unstable_by(newest_first);
-        let mut order: Vec<(u32, u64)> = again.iter().map(|&(_, index, write)| (index, write)).collect();
-        let (mut new, mut old) = (0, fresh.len());
-        while new < old && order.len() < max {
-            order.push((fresh[new].1, fresh[new].2));
-            new += 1;
-            if new < old && order.len() < max {
-                old -= 1;
-                order.push((fresh[old].1, fresh[old].2));
+        let mut census = [self.slots.len() as u64, 0, 0, 0, 0];
+        for (&index, w) in &self.slots {
+            if w.mapped > 0 {
+                census[3] += 1;
+            } else if w.looks > 0 {
+                census[2] += 1;
+            }
+            if w.due <= frame {
+                census[1] += 1;
+                census[4] = census[4].max(frame.saturating_sub(w.written));
+                if collect {
+                    due[usize::from(w.looks == 0 && w.mapped == 0)].push((index, w.write));
+                }
             }
         }
-        order.truncate(max);
+        (due, census)
+    }
+
+    /// Order only the entries that can be served this pass. A 4,096-slot
+    /// pass can have tens of thousands of due entries.
+    fn in_order([mut again, mut fresh]: Due, max: usize) -> Vec<(u32, u64)> {
+        let retry_count = again.len().min(max);
+        let fresh_count = fresh.len().min(max - retry_count);
+        let mut order = Vec::with_capacity(retry_count + fresh_count);
+        let newest_first = |a: &(u32, u64), b: &(u32, u64)| b.1.cmp(&a.1);
+        if retry_count > 0 {
+            if retry_count < again.len() {
+                again.select_nth_unstable_by(retry_count, newest_first);
+            }
+            let retries = &mut again[..retry_count];
+            retries.sort_unstable_by(newest_first);
+            order.extend_from_slice(retries);
+        }
+        if fresh_count == 0 {
+            return order;
+        }
+
+        let new_count = fresh_count.div_ceil(2);
+        let old_count = fresh_count / 2;
+        if fresh_count < fresh.len() {
+            fresh.select_nth_unstable_by(new_count, newest_first);
+            let old_start = fresh.len() - old_count;
+            if old_count > 0 {
+                fresh[new_count..].select_nth_unstable_by(old_start - new_count, newest_first);
+                fresh[old_start..].sort_unstable_by(newest_first);
+            }
+            fresh[..new_count].sort_unstable_by(newest_first);
+        } else {
+            fresh.sort_unstable_by(newest_first);
+        }
+        let (newest, rest) = fresh.split_at(new_count);
+        let mut oldest = rest.iter().rev().take(old_count);
+        for &(index, write) in newest {
+            order.push((index, write));
+            if let Some(&(index, write)) = oldest.next() {
+                order.push((index, write));
+            }
+        }
         order
     }
 
@@ -1234,25 +1268,6 @@ impl TextureQueue {
     /// (0: not uploaded, or all of it was).
     fn mapped(&self, index: u32) -> u64 {
         self.slots.get(&index).map_or(0, |w| w.mapped)
-    }
-
-    /// For the frame line: slots in the queue; of them due at `frame`;
-    /// waiting for their memory (looked at, never uploaded); uploaded in
-    /// part; and the frames the oldest due one has waited since its write.
-    fn census(&self, frame: u64) -> [u64; 5] {
-        let mut c = [self.slots.len() as u64, 0, 0, 0, 0];
-        for w in self.slots.values() {
-            if w.mapped > 0 {
-                c[3] += 1;
-            } else if w.looks > 0 {
-                c[2] += 1;
-            }
-            if w.due <= frame {
-                c[1] += 1;
-                c[4] = c[4].max(frame.saturating_sub(w.written));
-            }
-        }
-        c
     }
 }
 
@@ -1934,12 +1949,11 @@ impl HostHeap {
 
     /// Up to `max` title slots whose texture view is due at `frame`, each
     /// with its write number, in the order to serve them
-    /// ([`TextureQueue::due`]), and the queue's counts
-    /// ([`TextureQueue::census`]).
+    /// ([`TextureQueue::in_order`]), and the queue's counts.
     pub(crate) fn texture_slots_due(&self, frame: u64, max: usize) -> (Vec<(u32, u64)>, [u64; 5]) {
         let (due, census) = {
             let textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
-            (if max == 0 { Due::default() } else { textures.all_due(frame) }, textures.census(frame))
+            textures.scan(frame, max != 0)
         };
         (TextureQueue::in_order(due, max), census)
     }
@@ -2645,21 +2659,10 @@ impl HostHeap {
         self.tabled_in(index, false, crate::frame::current());
     }
 
-    /// The title slots that hold buffer views.
-    pub(crate) fn buffer_slots(&self) -> Vec<u32> {
-        self.buffers.all(u64::MAX)
-    }
-
-    /// Of [`HostHeap::buffer_slots`], those of one of `PARTS` parts: every
-    /// slot is in the same part each time.
-    pub(crate) fn buffer_slots_of<const PARTS: u32>(&self, part: u32) -> Vec<u32> {
-        self.buffers.part::<PARTS>(part)
-    }
-
-    /// The title slots whose buffer view was written, or went, since the
-    /// last call.
-    pub(crate) fn buffer_changes(&self) -> Vec<u32> {
-        self.changed.take()
+    /// The live buffer slots for a full sweep, or the union of slots written
+    /// or removed since the last sweep and the live slots in this stripe.
+    pub(crate) fn buffer_sweep_slots<const PARTS: u32>(&self, full: bool, part: Option<u32>) -> Vec<u32> {
+        self.buffers.sweep::<PARTS>(&self.changed, full, part)
     }
 
     /// Records what title slot `index` now holds for shaders that pick
@@ -3441,8 +3444,9 @@ impl HostHeap {
     /// that is brought up to date for it).
     #[cfg(feature = "diagnostics")]
     pub(crate) fn shows(&self, index: u32, buffer: &ID3D12Resource) -> Option<bool> {
-        let shown = self.kept_in(index)?;
-        Some(windows::core::Interface::as_raw(&shown) == windows::core::Interface::as_raw(buffer))
+        use windows::core::Interface;
+        let slot = self.kept.get(index as usize)?.lock().unwrap_or_else(|e| e.into_inner());
+        Some(slot.as_ref()?.as_raw() == buffer.as_raw())
     }
 
     /// What the queue of textures picked by index knows of title slot
@@ -5618,8 +5622,12 @@ mod tests {
         let order: Vec<u32> = q.due(9, 100).into_iter().map(|d| d.0).collect();
         // newest, oldest, newest, oldest, and so on
         assert_eq!(order, [5, 10, 17, 11, 16, 12, 15, 13, 14]);
-        assert_eq!(q.due(9, 2).len(), 2);
-        assert_eq!(q.census(9), [9, 9, 0, 0, 8]);
+        for max in 0..order.len() {
+            assert!(q.due(9, max).into_iter().map(|d| d.0).eq(order[..max].iter().copied()));
+        }
+        let (due, census) = q.scan(9, false);
+        assert!(due.iter().all(Vec::is_empty));
+        assert_eq!(census, [9, 9, 0, 0, 8]);
         // Slot 17's memory is not mapped: again next frame, then in 2, 4, 4.
         let write = |q: &TextureQueue, index: u32| q.due(u64::MAX, 100).iter().find(|d| d.0 == index).unwrap().1;
         let w17 = write(&q, 17);
@@ -5631,7 +5639,7 @@ mod tests {
             // Due again, and ahead of every slot never looked at.
             assert_eq!(q.due(frame, 100)[0].0, 17);
         }
-        assert_eq!(q.census(9)[2], 1);
+        assert_eq!(q.scan(9, false).1[2], 1);
         q.done(17, w17);
         assert!(!q.due(u64::MAX, 100).iter().any(|d| d.0 == 17));
         // Uploaded with part of its memory there: kept, with what was there.
@@ -5639,6 +5647,13 @@ mod tests {
         q.partly(16, w16, 12, 4096);
         assert_eq!(q.mapped(16), 4096);
         assert_eq!(q.due(12, 100)[0].0, 16);
+        // More retries than the budget: keep the newest retry, not the newest fresh write.
+        let w15 = write(&q, 15);
+        q.partly(15, w15, 12, 4096);
+        let order: Vec<u32> = q.due(12, 3).into_iter().map(|d| d.0).collect();
+        assert_eq!(order, [16, 15, 5]);
+        assert_eq!(q.due(12, 1), [(16, w16)]);
+        q.partly(15, w15, 20, 8192);
         // The title writes slot 16 again while the pass works on it: what
         // the pass then says about the old write changes nothing.
         q.written(16, 13, 0, false);
@@ -5647,8 +5662,6 @@ mod tests {
         assert_eq!(q.mapped(16), 0);
         assert_eq!(q.due(13, 100)[0].0, 16);
         // A draw that makes the host slot (`seen`) keeps what the queue knows,
-        let w15 = write(&q, 15);
-        q.partly(15, w15, 20, 8192);
         q.written(15, 14, 0, true);
         assert_eq!(q.mapped(15), 8192);
         // and queues a slot the queue did not hold.
@@ -5679,7 +5692,7 @@ mod tests {
         let now: Vec<u32> = q.due(2, 100).into_iter().map(|d| d.0).collect();
         assert!(!now.contains(&20) && !now.contains(&21));
         assert!(now.contains(&22) && now.contains(&23));
-        assert_eq!(q.census(2)[2], 0, "held slots do not wait for their memory");
+        assert_eq!(q.scan(2, false).1[2], 0, "held slots do not wait for their memory");
         // Due again at their frame, in the order they had.
         assert_eq!(q.due(101, 100), due);
         // Slot 21 is written again while held: due as written.
@@ -5930,7 +5943,7 @@ mod tests {
         let Some(heap) = HostHeap::new(false, 8) else {
             return; // no host GPU
         };
-        let marked = |slot: u32| heap.spanned.all(u64::MAX).contains(&slot);
+        let marked = |slot: u32| heap.spanned.all().contains(&slot);
         let at = 0x7fed_0000_0000u64;
         let view = |address: u64, width: u32| {
             let mut desc = [0u32; 16];
@@ -5951,7 +5964,7 @@ mod tests {
         assert!(heap.note_buffer(2, None, false).is_empty());
         let spans = heap.placed.lock().unwrap();
         assert!(spans.by_slot.is_empty() && spans.by_start.is_empty() && spans.first.is_empty());
-        assert!(heap.spanned.all(u64::MAX).is_empty());
+        assert!(heap.spanned.all().is_empty());
     }
 
     #[test]
@@ -5960,26 +5973,32 @@ mod tests {
         for slot in [199, 0, 64, 63, 130, 64] {
             set.put(slot);
         }
-        assert_eq!(set.all(u64::MAX), [0, 63, 64, 130, 199]);
-        assert_eq!(set.part::<2>(0), [0, 64, 130]);
+        assert_eq!(set.all(), [0, 63, 64, 130, 199]);
         assert!(set.remove(64) && !set.remove(64) && !set.remove(5));
-        assert_eq!(set.take(), [0, 63, 130, 199]);
-        assert!(set.take().is_empty());
+        assert_eq!(set.all(), [0, 63, 130, 199]);
     }
 
     #[test]
     fn spread_scan_visits_each_live_slot_in_its_original_part() {
         let set = Slots::new(201);
         let live: Vec<u32> = (0..201).filter(|slot| slot % 5 != 2).collect();
+        let changed = Slots::new(201);
         for &slot in &live {
             set.put(slot);
         }
         for part in 0..16 {
             let expected: Vec<_> = live.iter().copied().filter(|slot| slot % 16 == part).collect();
-            assert_eq!(set.part::<16>(part), expected);
+            assert_eq!(set.sweep::<16>(&changed, false, Some(part)), expected);
         }
-        assert!(set.part::<16>(16).is_empty());
-        assert_eq!(set.take(), live);
+        for slot in [0, 2, 65] {
+            changed.put(slot);
+        }
+        let expected: Vec<_> = (0..201).filter(|slot| (live.contains(slot) && slot % 16 == 0) || [2, 65].contains(slot)).collect();
+        assert_eq!(set.sweep::<16>(&changed, false, Some(0)), expected, "live and changed slots are visited once");
+        assert!(set.sweep::<16>(&changed, false, None).is_empty());
+        changed.put(2);
+        assert_eq!(set.sweep::<16>(&changed, true, None), live, "a full rebuild drops removed slots");
+        assert!(set.sweep::<16>(&changed, false, None).is_empty());
     }
 
     /// A slot a draw read through a table leaves the queue; the title's

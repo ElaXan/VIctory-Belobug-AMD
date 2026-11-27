@@ -113,6 +113,28 @@ impl<'a> Container<'a> {
     }
 }
 
+/// Reads one section without allocating the container's section directory.
+pub(crate) fn part_data(data: &[u8], fourcc: FourCC) -> Option<&[u8]> {
+    if data.get(..4)? != b"DXBC" {
+        return None;
+    }
+    let total = u32_at(data, 0x18).ok()? as usize;
+    let count = u32_at(data, 0x1c).ok()? as usize;
+    if count > MAX_PARTS {
+        return None;
+    }
+    let data = data.get(..total)?;
+    for offset in data.get(HEADER_SIZE..HEADER_SIZE + 4 * count)?.chunks_exact(4) {
+        let at = u32::from_le_bytes(offset.try_into().expect("four bytes")) as usize;
+        let (header, rest) = data.get(at..)?.split_at_checked(8)?;
+        if header[..4] == fourcc.0 {
+            let size = u32_at(header, 4).ok()? as usize;
+            return rest.get(..size);
+        }
+    }
+    None
+}
+
 pub(crate) fn u16_at(data: &[u8], at: usize) -> Result<u16, ShaderError> {
     data.get(at..at + 2)
         .map(|b| u16::from_le_bytes(b.try_into().expect("2 bytes")))

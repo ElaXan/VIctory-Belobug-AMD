@@ -383,6 +383,57 @@ pub struct UserData {
     pub dword: u32,
 }
 
+/// Whether this shader needs the integer image bindings of the skin
+/// diffusion path. The shader cache versions these translations separately.
+pub fn uses_typed_skin_images(container: &[u8]) -> bool {
+    crate::dxbc::part_data(container, FourCC::PSV0).is_some_and(|p| !skin_images(p).is_empty())
+}
+
+// The console takes the component type from the image descriptor, not from
+// the shader resource table. These passes exchange integer tile masks,
+// stencil, packed screen-probe coefficients and packed diffuse light.
+fn skin_images(psv: &[u8]) -> &'static [lower::ImageBinding] {
+    use crate::ResourceType::{Srv, Uav};
+    const MATERIAL_TILES: &[lower::ImageBinding] = &[
+        (Srv, 1, 16, 1),
+        (Uav, 1, 48, 1), (Uav, 1, 56, 1), (Uav, 1, 64, 1), (Uav, 1, 72, 1), (Uav, 1, 80, 1),
+    ];
+    const REDUCE_TILES: &[lower::ImageBinding] = &[(Srv, 1, 0, 1), (Srv, 1, 8, 1), (Uav, 1, 24, 1), (Uav, 1, 32, 1)];
+    const TILE_VERTEX: &[lower::ImageBinding] = &[(Srv, 1, 48, 1), (Srv, 1, 56, 1)];
+    const SSS_VERTEX: &[lower::ImageBinding] = &[(Srv, 1, 8, 1), (Srv, 1, 16, 1)];
+    const LIGHTING: &[lower::ImageBinding] = &[(Srv, 1, 72, 1)];
+    // X32_TYPELESS_G8X24_UINT: the stencil bits arrive in the G component.
+    const SKIN_LIGHTING: &[lower::ImageBinding] = &[(Srv, 0, 432, 2), (Srv, 1, 72, 1)];
+    const PROBE_RESOLVE: &[lower::ImageBinding] = &[(Uav, 1, 208, 1)];
+    const GENERATE_MASKS: &[lower::ImageBinding] = &[(Uav, 1, 8, 1), (Uav, 1, 32, 1)];
+    const CLASSIFY: &[lower::ImageBinding] = &[(Srv, 1, 0, 1), (Uav, 1, 24, 1)];
+    const PREFILTER: &[lower::ImageBinding] = &[(Srv, 1, 16, 1), (Srv, 1, 24, 1)];
+    const RESOLVE: &[lower::ImageBinding] = &[(Srv, 1, 24, 1), (Srv, 1, 40, 1), (Srv, 1, 56, 1)];
+    psv.split(|&b| b == 0)
+        .find_map(|name| match name {
+            b"CS_MaterialTilesInitial_62659891_Wrapped" => Some(MATERIAL_TILES),
+            b"CS_MaterialTiles_d49ba56b_Wrapped" => Some(REDUCE_TILES),
+            b"VS_TiledLighting_fdbb4ddc_Wrapped"
+            | b"VS_TiledLighting_fbbe4c3c_Wrapped"
+            | b"VS_TiledLighting_6ab2dd90_Wrapped" => Some(TILE_VERTEX),
+            b"VS_TiledLighting_44ece319_Wrapped" => Some(SSS_VERTEX),
+            b"TL_PS_PBR_MATERIAL_SKIN_42ad1e50_Wrapped"
+            | b"TL_PS_NoDir_PBR_MATERIAL_SKIN_42ad1e50_Wrapped"
+            | b"TL_PS_PBR_MATERIAL_SKIN_WETNESS_eeda3dd7_Wrapped"
+            | b"TL_PS_NoDir_PBR_MATERIAL_SKIN_WETNESS_eeda3dd7_Wrapped"
+            | b"TL_PS_PBR_MATERIAL_SKIN_UNDERWATER_d91a9f83_Wrapped"
+            | b"TL_PS_NoDir_PBR_MATERIAL_SKIN_UNDERWATER_d91a9f83_Wrapped" => Some(SKIN_LIGHTING),
+            b"CS_SSSTileClassification_be29fabb_Wrapped" => Some(CLASSIFY),
+            b"CS_SSSPrefilterHalf_MaterialTiles_fd35c341_Wrapped" => Some(PREFILTER),
+            b"PS_SSSResolve_44ece319_Wrapped" => Some(RESOLVE),
+            b"CS_ScreenProbes_TemporalResolve_ReflectiveCaustics_a911b49c_Wrapped" => Some(PROBE_RESOLVE),
+            b"CS_GenerateMaterialMasks_5305082e_Wrapped" => Some(GENERATE_MASKS),
+            name if name.starts_with(b"TL_PS_") && name.ends_with(b"_Wrapped") => Some(LIGHTING),
+            _ => None,
+        })
+        .unwrap_or(&[])
+}
+
 /// Translates the vertex, pixel, compute or mesh program of a console
 /// shader container.
 ///
@@ -794,7 +845,8 @@ fn emit_program(
         }
         _ => 0,
     };
-    let l = lower::lower(&lower::Parts {
+    let uint_images = c.part(FourCC::PSV0).map_or(&[][..], |p| skin_images(p.data));
+    let l = lower::lower_typed(&lower::Parts {
         native,
         p,
         st,
@@ -804,7 +856,7 @@ fn emit_program(
         outputs,
         prims,
         mesh_stride,
-    })?;
+    }, uint_images)?;
     let wave_size = l.wave_size;
     let shader = HostShader {
         stage: native.stage,

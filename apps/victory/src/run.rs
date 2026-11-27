@@ -226,13 +226,13 @@ pub fn run(
             None => println!("frame rate: our clock {ms} ms; the title's own rate (30) left as it is"),
         }
     }
-    // The output size and render scale (VICTORY_OUTPUT, VICTORY_RENDER_SCALE,
-    // VICTORY_UPSCALER; each off without it).
+    // Output, render-scale and upscaler patches. Non-native Series S output
+    // also requires the title's own upscaler.
     #[cfg(windows)]
     if execute && fsr.is_none() {
         let size = image.info().size_of_image as usize;
         // SAFETY: the image stays mapped and nothing of it has run yet.
-        unsafe { victory_loader::resolution::apply_asked(image.base(), size) };
+        unsafe { victory_loader::resolution::apply_asked(image.base(), size, matches!(console, Console::SeriesS)) }?;
     }
     if !execute {
         println!("not executing (pass --execute to start the title)");

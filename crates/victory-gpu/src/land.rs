@@ -522,15 +522,20 @@ impl Notes {
             return;
         }
         let noting = std::time::Instant::now();
+        self.pages.sort_unstable();
+        self.pages.dedup();
         let (now, blocks) = crate::watch::landed_beside(&self.pages, &self.spans);
         TAKEN[0].fetch_add(blocks.len() as u64, Ordering::Relaxed);
         if taken() {
+            self.landed.sort_unstable_by_key(|&(block, _)| block);
+            let mut landings = self.landed.as_slice();
             for (block, before) in blocks {
-                let mut through = self.landed.iter().filter(|l| l.0 == block).map(|l| l.1);
-                let Some(copy) = through.next() else {
-                    continue;
-                };
-                if !copy.is_null() && through.all(|other| other == copy) {
+                landings = &landings[landings.partition_point(|&(at, _)| at < block)..];
+                let count = landings.partition_point(|&(at, _)| at == block);
+                let (here, rest) = landings.split_at(count);
+                landings = rest;
+                let Some(&(_, copy)) = here.first() else { continue };
+                if !copy.is_null() && here.iter().all(|&(_, other)| other == copy) {
                     // SAFETY: the job holds its copies until this is done.
                     let copy = unsafe { &*copy };
                     TAKEN[1].fetch_add(u64::from(copy.landed(block, before, now)), Ordering::Relaxed);

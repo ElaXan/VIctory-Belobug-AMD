@@ -86,6 +86,108 @@ scripts\play.ps1 -Exe <path of your copy's executable>
 `scripts\play.ps1 -Safe` leaves out the newest, faster ways; try it first when
 something is wrong. `-RayTracing` turns the title's ray-traced indirect light on.
 
+### RX 6600 XT and other 8 GB GPUs
+
+```powershell
+scripts\play.ps1 -Exe <path of your copy's executable> -Performance
+```
+
+This selects Series S at 720p with the title's own upscaler, keeps ray tracing
+off, and enables the five renderer ports above. It caps eligible streamed
+textures at 512 pixels per side when their mip chains allow it. The indirect
+lighting estimate gathers one quarter as many directional probes, trading
+lighting detail for less GPU work. Routine streaming has a separate time
+budget from the one-shot material bakes.
+Its streaming budget reserves up to 1 GiB for render targets not yet made,
+instead of the general 3 GiB allowance. New streamed copies still stop at the
+DXGI budget; after the initial texture floor, the preset uses a 94% threshold
+that accounts for outstanding render-target and buffer reserves.
+
+The prologue's skin diffusion passes read and write packed lighting and
+tile masks as unsigned textures, without interpreting their bits as floats.
+The tiled-lighting mask reduction and its vertex consumers also use integer
+views, and the skin pixel shaders read stencil through its integer channel.
+Tiled lighting also gathers the packed screen-probe coefficients as integers
+so their bit fields survive the round trip through the R16_UINT texture.
+
+The runtime also defaults to a soft 6 ms / 96 MiB routine texture upload
+budget without backlog catch-up whenever DXGI reports at most 8 GiB of local
+budget. It stops admitting new streamed copies at the DXGI budget even if
+the cache has not filled its usual minimum. These limits do not cap total GPU
+use or a single upload.
+
+Placed textures are queued again when a direct GPU landing or kernel write
+changes their bytes through a sibling mapping. `VICTORY_TEXTURE_ALIASES=0`
+disables these additional notifications for diagnosis; it does not change ray
+tracing or the buffer write watch.
+
+The preset also makes title buffers from 1 MiB eligible for local VRAM, with
+a 1 GiB allowance for their GPU copies (not including comparison buffers).
+For those buffers the GPU detects shader writes instead of the CPU taking
+snapshots before submission. Residency checks still apply.
+
+The buffer refresh path walks journal shards without allocating a list of
+shards for each look, processes guard flags a word at a time, and skips
+pages with no writes when a previous refresh already covers the range.
+Clean checks read page and range coverage under one lock, and skip scanning
+a journal shard when the copy is at least as recent as its newest write.
+Dirty-page handling reuses the guard's page list for journaling and
+publication, and avoids retrying an identical one-block protection change.
+Small refresh batches drop ranges already known clean before dispatch;
+larger batches group range checks across the refresh workers.
+Bindless buffer refresh planning visits occupied view slots in slot order,
+while still rechecking each stripe for views of released or remapped buffers.
+Sweep workers reuse their result buffers and apply the results in slot
+order. Comparing a slot with the copy it references does not take an
+extra resource reference.
+Placed descriptor shapes are published once and read without the
+resource-view registry lock. Resource-backed descriptors still check
+their generation so released resources cannot be resolved again.
+If a thin list reaches its final close before the bindless sweep finishes,
+the sweep completes the native close. The translation worker can start
+another list, but the submit queue still waits for the closed list.
+Submission preparation folds buffer refreshes by copy in one pass instead
+of collecting and looking up the touches again. Refreshes after a shader
+write in the same submission part stay at their original boundary.
+Snapshot preparation walks sorted GPU-write ranges without allocating gap
+lists, and does not touch the snapshot when earlier writes cover the range.
+The in-flight write scan indexes only copies with pending GPU writes; idle
+copies also skip the pending-range lock during refresh.
+
+Use `-Performance -More @{VICTORY_OUTPUT='1920x1080'; VICTORY_AMBIENT_LOW_RES='0'}`
+to restore output and lighting detail. The title's shipped Series S FidelityFX
+tables only support 1080p; VIctory selects the built-in upscaler for other
+explicit outputs. The resolution patch is byte-checked before the game runs.
+
+Compare the same 3D scene after streaming and pipeline creation settle. The
+target is **33.3 ms/frame**. The frame log reports CPU preparation and GPU
+time, and the video-memory log reports local usage against the DXGI budget.
+Keep `VICTORY_D3D12_DRED` at its preset default (`light`) for performance
+runs; full DRED records a marker for each command and can bottleneck recording.
+
+For a device reset, install Windows' **Graphics Tools** optional feature
+and rerun the diagnostics build with
+`-More @{VICTORY_D3D12_DEBUG='1'; VICTORY_D3D12_DRED='1'}`. Use this run
+for error reports, not FPS comparisons. The ambient pass binds a depth SRV
+only for its resolve dispatches, and the buffer hash pass is submitted
+after buffer states have decayed from the title submission. A reset with
+no breadcrumbs does not identify a failing shader.
+
+On the RX 6600 XT, the 720p profile entered 3D at 2.3–2.9 FPS during
+initial streaming: 4.3–4.6 GiB of local VRAM used against a 7.2 GiB DXGI
+budget, with hundreds of host pipelines queued and 135–216 ms spent
+preparing submissions per frame. Lowering resolution further is not a
+fix for that CPU-side deficit. To warm pipelines ahead of the next run,
+record them on an initial run with `-More @{VICTORY_PIPELINE_BOOK='1'}`,
+then close the game and warm the same shader variant:
+
+```powershell
+$env:VICTORY_PORT_CBV = '1'
+target\diag\victory.exe warm --used --jobs 2
+```
+
+### PC FidelityFX
+
 For PC FSR 4.1.2, set `[paths].fidelityfx_dir` in `victory.toml` or
 `VICTORY_FIDELITYFX_DIR` to the folder containing AMD's signed
 `amd_fidelityfx_upscaler_dx12.dll`. Use the DirectX 12 upscaler in
@@ -123,6 +225,11 @@ In short; the reasons and the measurements are in [docs/findings.md](docs/findin
 
 - **List calls are written down, not carried out, on the title's threads**
   (`VICTORY_THIN`): eight threads of ours translate them.
+  The recording retains its guest objects and upload allocations until
+  its final submitted part completes, or the abandoned recording is no
+  longer being translated.
+  A submitted recording does not hold an idle native command list while
+  it waits for the title to reset it.
 - **Submissions are prepared by a thread of ours and joined**
   (`VICTORY_ASYNC_SUBMIT`, `VICTORY_JOIN_PARTS`), with what can be spread over
   threads spread: refreshes, compares (AVX2), descriptor records, landings.

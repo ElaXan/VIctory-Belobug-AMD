@@ -9,7 +9,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::UserData;
-use super::bitcode::{Attr, Bin, Cast, Rmw, Tag, Term, V, pred};
+use super::bitcode::{Attr, Bin, Cast, Rmw, Tag, Term, Ty, V, pred};
 use super::container::SigElement;
 use super::shader::{Shader, flags};
 use crate::ShaderError;
@@ -86,8 +86,16 @@ enum Stop {
     Fail(ShaderError),
 }
 
+#[cfg(test)]
 pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
-    lower_counted(parts, counted_in_threads(parts))
+    lower_typed(parts, &[])
+}
+
+/// (Access kind, root slot, dword offset, component count) of a UINT texture.
+pub(super) type ImageBinding = (ResourceType, u8, u32, u32);
+
+pub(super) fn lower_typed(parts: &Parts, uint_images: &'static [ImageBinding]) -> Result<Lowered, ShaderError> {
+    lower_parts(parts, counted_in_threads(parts), uint_images)
 }
 
 /// Whether the title dispatches the program by a count of threads whose last
@@ -107,13 +115,16 @@ fn counted_in_threads(parts: &Parts) -> bool {
         && !parts.p.blocks.iter().flat_map(|b| &b.insts).any(|i| i.name() == "s_barrier")
 }
 
-/// [`lower`]; `counted`: the lanes past a dispatch's count of threads leave
-/// at once (`shader.rs` `USER_DISPATCH_THREADS_X`; after DexNom/VIctory
-/// bc3cd4b0, which does so for two of the programs by their digests).
+/// `counted`: whether to leave lanes past a partial group's thread count out.
+#[cfg(test)]
 pub(super) fn lower_counted(parts: &Parts, counted: bool) -> Result<Lowered, ShaderError> {
+    lower_parts(parts, counted, &[])
+}
+
+fn lower_parts(parts: &Parts, counted: bool, uint_images: &'static [ImageBinding]) -> Result<Lowered, ShaderError> {
     let mut bad = HashMap::new();
     loop {
-        match Lower::new(parts, &bad).run(counted) {
+        match Lower::new(parts, &bad, uint_images).run(counted) {
             Ok(l) => return Ok(l),
             Err(Stop::Retry(v, why)) => {
                 if bad.insert(v, why).is_some() {
@@ -263,6 +274,7 @@ struct Lower<'a> {
     s: Shader,
     x: &'a Parts<'a>,
     bad: &'a HashMap<Value, Why>,
+    uint_images: Option<(&'static [ImageBinding], Ty)>,
     lane_fail: HashMap<Value, Why>,
     vals: HashMap<Value, Val>,
     floats: HashMap<Value, V>,
@@ -1794,7 +1806,7 @@ fn unsupported(offset: usize, what: Why) -> Stop {
 }
 
 impl<'a> Lower<'a> {
-    fn new(x: &'a Parts<'a>, bad: &'a HashMap<Value, Why>) -> Self {
+    fn new(x: &'a Parts<'a>, bad: &'a HashMap<Value, Why>, uint_images: &'static [ImageBinding]) -> Self {
         let p = x.p;
         let mut phi_at = HashMap::new();
         for (b, block) in p.blocks.iter().enumerate() {
@@ -1803,6 +1815,10 @@ impl<'a> Lower<'a> {
             }
         }
         let mut s = Shader::new(x.native.stage == HwStage::Ps);
+        let uint_images = (!uint_images.is_empty()).then(|| {
+            let ty = s.m.named_struct("dx.types.ResRet.i32", vec![s.t.i32; 5]);
+            (uint_images, ty)
+        });
         s.inputs = x.inputs.clone();
         s.outputs = x.outputs.clone();
         let insts = || p.blocks.iter().flat_map(|b| &b.insts);
@@ -2035,6 +2051,7 @@ impl<'a> Lower<'a> {
             s,
             x,
             bad,
+            uint_images,
             lane_fail: HashMap::new(),
             vals: HashMap::new(),
             floats: HashMap::new(),
@@ -11464,7 +11481,22 @@ impl<'a> Lower<'a> {
             self.s.flags |= flags::ROVS;
         }
         let rov = if ordered { 0x2000 } else { 0 };
-        let props = (kind | if uav { 0x1000 } else { 0 } | rov, 0x409);
+        let uint_result = self.uint_images.and_then(|(bindings, ty)| {
+            if kind != 2 {
+                return None;
+            }
+            let (param, byte) = self.entry(src)?;
+            let root = self.x.native.layout.get(param)?;
+            let access = if uav { ResourceType::Uav } else { ResourceType::Srv };
+            if root.root != RootType::Table || byte % 4 != 0 {
+                return None;
+            }
+            bindings.iter().find_map(|&(kind, slot, dword, components)| {
+                (kind == access && slot == root.slot && dword == byte / 4).then_some((ty, components))
+            })
+        });
+        let component = uint_result.map_or(0x409, |(_, count)| count << 8 | 5);
+        let props = (kind | if uav { 0x1000 } else { 0 } | rov, component);
         if let Some(op) = name.strip_prefix("image_atomic_") {
             // GLC returns the old value. DXIL implements subtraction by adding
             // the two's complement of the operand at the same width.
@@ -11573,11 +11605,10 @@ impl<'a> Lower<'a> {
             if name != "image_store" {
                 return Err("an image store to a mip level");
             }
-            // shortcut: stores are taken to write all four channels of a
-            // float format (the console converts by the view's format).
-            // One channel goes into a view the program also counts in.
-            let counter = *dmask == 1 && self.is_counter(src);
-            if *dmask != 0xF && !counter {
+            // Unannotated stores have four float channels, except to the
+            // scalar UINT counter inferred from an atomic on the same view.
+            let scalar_uint = uint_result.is_some() || *dmask == 1 && self.is_counter(src);
+            if *dmask != 0xF && !(*dmask == 1 && scalar_uint) {
                 return Err("an image store of some channels");
             }
             let iu = self.s.m.undef(self.s.t.i32);
@@ -11588,7 +11619,7 @@ impl<'a> Lower<'a> {
             let Operand::Vector { reg, .. } = *data else {
                 return Err("image store data");
             };
-            if counter {
+            if scalar_uint {
                 let v = inst.read(Reg::V(reg)).ok_or("image store data")?;
                 let x = self.i32_of(v)?;
                 // A 16-bit integer, extended by the view's sign: the same
@@ -11708,6 +11739,10 @@ impl<'a> Lower<'a> {
         let h = self.handle(site, src, false, props)?;
         let fu = self.s.m.undef(self.s.t.f32);
         let iu = self.s.m.undef(self.s.t.i32);
+        let (load, load_result) = uint_result.map_or(
+            ("textureLoad.f32", self.s.t.res_ret),
+            |(ty, _)| ("textureLoad.i32", ty),
+        );
         // A gather at a named level, done as four texel reads (below).
         let mut gathered: Option<[V; 4]> = None;
         let r = if sample {
@@ -11853,10 +11888,13 @@ impl<'a> Lower<'a> {
                                    args: &[V],
                                    gathered: &mut Option<[V; 4]>|
              -> V {
+                let uint = uint_result.filter(|_| opcode == 73);
+                let result = uint.map_or(l.s.t.res_ret, |(ty, _)| ty);
+                let component = if uint.is_some() { l.s.t.i32 } else { l.s.t.f32 };
                 let Some((idx, ref regs)) = sampler_choice else {
                     return l
                         .s
-                        .op(c, intrinsic, Attr::ReadOnly, l.s.t.res_ret, opcode, args);
+                        .op(c, intrinsic, Attr::ReadOnly, result, opcode, args);
                 };
                 let merge = l.s.m.new_block();
                 let mut cur_test = c;
@@ -11880,7 +11918,7 @@ impl<'a> Lower<'a> {
                         arm,
                         intrinsic,
                         Attr::ReadOnly,
-                        l.s.t.res_ret,
+                        result,
                         opcode,
                         &arm_args,
                     );
@@ -11891,9 +11929,9 @@ impl<'a> Lower<'a> {
                     l.s.m.terminate(arm, Term::Br(merge));
                     last_r = r_i;
                 }
-                let mut phis = [fu; 4];
+                let mut phis = [l.s.m.undef(component); 4];
                 for (ch, incoming) in per_ch.into_iter().enumerate() {
-                    let phi = l.s.m.phi(merge, l.s.t.f32);
+                    let phi = l.s.m.phi(merge, component);
                     l.s.m.set_phi(phi, incoming);
                     phis[ch] = phi;
                 }
@@ -12107,9 +12145,9 @@ impl<'a> Lower<'a> {
                         for (slot, (x, y)) in g.iter_mut().zip(texels) {
                             let r = self.s.op(
                                 c,
-                                "textureLoad.f32",
+                                load,
                                 Attr::ReadOnly,
-                                self.s.t.res_ret,
+                                load_result,
                                 66,
                                 &[h, mip, x, y, iu, iu, iu, iu],
                             );
@@ -12121,7 +12159,12 @@ impl<'a> Lower<'a> {
                     } else {
                         args.extend(&os[..2]);
                         args.push(self.s.m.i32(dmask.trailing_zeros()));
-                        call_sample(self, "textureGather.f32", 73, &args, &mut gathered)
+                        let gather = if uint_result.is_some() {
+                            "textureGather.i32"
+                        } else {
+                            "textureGather.f32"
+                        };
+                        call_sample(self, gather, 73, &args, &mut gathered)
                     }
                 }
             }
@@ -12142,14 +12185,7 @@ impl<'a> Lower<'a> {
             let mut args = vec![h, mip];
             args.extend(&cs);
             args.extend([iu, iu, iu]);
-            self.s.op(
-                c,
-                "textureLoad.f32",
-                Attr::ReadOnly,
-                self.s.t.res_ret,
-                66,
-                &args,
-            )
+            self.s.op(c, load, Attr::ReadOnly, load_result, 66, &args)
         };
         let Operand::Vector { reg, .. } = *data else {
             return Err("an image result");
@@ -12165,7 +12201,9 @@ impl<'a> Lower<'a> {
                 Some(g) => g[ch as usize],
                 None => self.s.m.extract(c, r, ch),
             };
-            xs.push(if *d16 {
+            xs.push(if uint_result.is_some() {
+                x
+            } else if *d16 {
                 // shortcut: d16 results are taken as floats (rounded to
                 // nearest even); integer formats would keep 16 bits.
                 let i32t = self.s.t.i32;

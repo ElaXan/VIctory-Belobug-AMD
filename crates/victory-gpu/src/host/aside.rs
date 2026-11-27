@@ -6,9 +6,9 @@
 //!
 //! What it finds are refreshes of host copies, which are steps of the list
 //! for its submission, and what it makes are descriptors, which the card
-//! reads when the list runs: both are there when the list is closed
-//! (`HostList::close` waits), and the refreshes stand at the place in the
-//! list's steps where the pass was begun.
+//! reads when the list runs. Native close waits for the results and inserts
+//! the refreshes where the pass began. A thin translation worker can hand
+//! that final close off to the sweep instead of waiting for it.
 
 use super::*;
 
@@ -16,7 +16,12 @@ use super::*;
 pub(crate) type Refresh = (std::sync::Arc<crate::shadow::Shadow>, u64, u64);
 
 /// What is being found, until it is.
-pub(crate) struct Coming(Mutex<Option<Vec<Refresh>>>, std::sync::Condvar);
+pub(crate) struct Coming(Mutex<ResultState>, std::sync::Condvar);
+
+enum ResultState {
+    Waiting(Option<Job>),
+    Ready(Option<Vec<Refresh>>),
+}
 
 /// Since the last frame line: microseconds lists waited at their close.
 pub(crate) static WAITED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -28,7 +33,8 @@ impl Coming {
         let _waiting = crate::timeline::span("a list's close waits for the heap's views");
         let mut found = self.0.lock().unwrap_or_else(|e| e.into_inner());
         loop {
-            if let Some(found) = found.take() {
+            if let ResultState::Ready(found) = &mut *found {
+                let found = found.take().expect("heap results are consumed only once");
                 WAITED.fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
                 return found;
             }
@@ -36,9 +42,25 @@ impl Coming {
         }
     }
 
+    /// Hands off the final close only while the sweep is still in progress.
+    /// If it is ready, the caller closes the list directly.
+    pub(crate) fn after_if_pending(&self, close: impl FnOnce() + Send + 'static) -> bool {
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let ResultState::Waiting(after) = &mut *state else { return false };
+        assert!(after.is_none(), "a heap sweep closes at most one list");
+        *after = Some(Box::new(close));
+        true
+    }
+
     fn found(&self, what: Vec<Refresh>) {
-        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(what);
+        let before = {
+            let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::replace(&mut *state, ResultState::Ready(Some(what)))
+        };
         self.1.notify_all();
+        if let ResultState::Waiting(Some(close)) = before {
+            close();
+        }
     }
 }
 
@@ -53,12 +75,13 @@ type Job = Box<dyn FnOnce() + Send>;
 /// there is no such thread.
 pub(crate) fn begin(work: impl FnOnce() -> Vec<Refresh> + Send + 'static) -> std::sync::Arc<Coming> {
     static THREAD: OnceLock<Option<Mutex<std::sync::mpsc::Sender<Job>>>> = OnceLock::new();
-    let coming = std::sync::Arc::new(Coming(Mutex::new(None), std::sync::Condvar::new()));
+    let coming = std::sync::Arc::new(Coming(Mutex::new(ResultState::Waiting(None)), std::sync::Condvar::new()));
     let told = coming.clone();
     let job: Job = Box::new(move || {
         // (However it ends, the list that waits goes on.)
-        let _aside = crate::timeline::span("beside: the heap's views");
+        let aside = crate::timeline::span("beside: the heap's views");
         let found = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).unwrap_or_default();
+        aside.end();
         told.found(found);
     });
     let thread = THREAD.get_or_init(|| {
@@ -67,6 +90,7 @@ pub(crate) fn begin(work: impl FnOnce() -> Vec<Refresh> + Send + 'static) -> std
             .name("victory-aside".into())
             .spawn(move || {
                 crate::cores::keep_on_fast_cores("victory-aside");
+                crate::queue::no_drain_here();
                 jobs.into_iter().for_each(|job| job())
             })
             .ok()
@@ -94,10 +118,26 @@ mod tests {
             let _ = wait.recv();
             Vec::new()
         });
-        assert!(coming.0.lock().unwrap().is_none());
+        assert!(matches!(*coming.0.lock().unwrap(), ResultState::Waiting(None)));
         go.send(()).unwrap();
         assert!(coming.wait().is_empty());
         assert!(begin(|| panic!("a panic of the work")).wait().is_empty());
         assert!(begin(Vec::new).wait().is_empty());
+    }
+
+    #[test]
+    fn a_deferred_close_runs_after_heap_results_are_available() {
+        let (go, sweep) = std::sync::mpsc::channel::<()>();
+        let coming = begin(move || {
+            sweep.recv().unwrap();
+            Vec::new()
+        });
+        let for_close = coming.clone();
+        let (closed, done) = std::sync::mpsc::channel();
+        assert!(coming.after_if_pending(move || closed.send(for_close.wait()).unwrap()));
+        assert!(matches!(done.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)));
+        go.send(()).unwrap();
+        assert!(done.recv_timeout(std::time::Duration::from_secs(2)).unwrap().is_empty());
+        assert!(!coming.after_if_pending(|| panic!("a finished sweep must not queue a second close")));
     }
 }

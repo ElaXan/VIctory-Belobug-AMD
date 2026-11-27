@@ -1,8 +1,8 @@
 //! The title's output size and render scale (`VICTORY_OUTPUT`,
-//! `VICTORY_RENDER_SCALE`, `VICTORY_FFX_SCALE`, `VICTORY_UPSCALER`; each off
-//! without it): places
-//! in the title's code changed at load, each compared byte for byte first
-//! and left alone, said so, if it differs (another build of the title).
+//! `VICTORY_RENDER_SCALE`, `VICTORY_FFX_SCALE`, `VICTORY_UPSCALER`): places
+//! in the title's code changed at load, each compared byte for byte first.
+//! Series S's shipped FidelityFX shaders accept only 1920x1080 output,
+//! so other explicit Series S outputs require the title's own upscaler.
 //!
 //! What the title does (game_scarlett_master.exe 1.0.2.1, image offsets):
 //!
@@ -289,6 +289,24 @@ pub unsafe fn write(base: usize, size: usize, site: &Site, code: &[u8]) -> Patch
     Patched::Done
 }
 
+#[cfg(any(windows, test))]
+fn needs_own_upscaler(series_s: bool, output: Option<(u32, u32)>) -> bool {
+    series_s && output.is_some_and(|size| size != (1920, 1080))
+}
+
+#[cfg(any(windows, test))]
+fn select_upscaler(own_required: bool, requested: Option<u32>) -> anyhow::Result<Option<u32>> {
+    if own_required {
+        anyhow::ensure!(
+            requested != Some(7),
+            "Series S FidelityFX requires 1920x1080 output; use VICTORY_UPSCALER=6 or unset it for this output"
+        );
+        Ok(Some(6))
+    } else {
+        Ok(requested)
+    }
+}
+
 /// Applies what the switches ask for; a line each in the log and on
 /// standard output.
 ///
@@ -296,24 +314,11 @@ pub unsafe fn write(base: usize, size: usize, site: &Site, code: &[u8]) -> Patch
 /// The image of `size` bytes at `base` stays mapped and no thread runs its
 /// code yet.
 #[cfg(windows)]
-pub unsafe fn apply_asked(base: usize, size: usize) {
-    let mut asked: Vec<(&Site, Vec<u8>, String)> = Vec::new();
-    if let Some((w, h)) = asked_output() {
-        asked.push((&OUTPUT, output_code(w, h), format!("{w}x{h}")));
-        if (w, h) != (3840, 2160) {
-            asked.push((&POOL_CHECK, pool_check_code(), format!("{w}x{h}")));
-        }
-    }
-    if let Some(s) = asked_render_scale() {
-        asked.push((&OWN_SCALE, own_scale_code(s), format!("{s}")));
-    }
-    if let Some(s) = asked_ffx_scale() {
-        asked.push((&FFX_SCALE, ffx_scale_code(s), format!("{s}")));
-    }
-    if let Some(kind) = asked_upscaler() {
-        asked.push((&PICKER, picker_code(kind), format!("returns {kind}")));
-    }
-    for (site, code, value) in asked {
+pub unsafe fn apply_asked(base: usize, size: usize, series_s: bool) -> anyhow::Result<()> {
+    let output = asked_output();
+    let own_required = needs_own_upscaler(series_s, output);
+    let upscaler = select_upscaler(own_required, asked_upscaler())?;
+    let patch = |site: &Site, code: Vec<u8>, value: String| {
         // SAFETY: the caller's promise.
         let done = unsafe { write(base, size, site, &code) };
         let offset = format!("{:#x}", site.at);
@@ -323,7 +328,28 @@ pub unsafe fn apply_asked(base: usize, size: usize) {
             Patched::Failed(why) => tracing::warn!(site = %offset, what = site.what, why, "resolution: not patched"),
         }
         println!("resolution: {} ({value}) at title+{offset}: {done:?}", site.what);
+        done
+    };
+    if let Some(kind) = upscaler {
+        let done = patch(&PICKER, picker_code(kind), format!("returns {kind}"));
+        anyhow::ensure!(!own_required || done == Patched::Done, "cannot use this Series S output without patching the upscaler");
     }
+    if let Some((w, h)) = output {
+        let value = format!("{w}x{h}");
+        if (w, h) != (3840, 2160) {
+            let done = patch(&POOL_CHECK, pool_check_code(), value.clone());
+            anyhow::ensure!(done == Patched::Done, "cannot change the output without patching the back buffer pool check");
+        }
+        let done = patch(&OUTPUT, output_code(w, h), value);
+        anyhow::ensure!(done == Patched::Done, "cannot apply the requested output size");
+    }
+    if let Some(s) = asked_render_scale() {
+        patch(&OWN_SCALE, own_scale_code(s), format!("{s}"));
+    }
+    if let Some(s) = asked_ffx_scale() {
+        patch(&FFX_SCALE, ffx_scale_code(s), format!("{s}"));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -341,6 +367,16 @@ mod tests {
         assert_eq!(parse_render_scale("1"), Some(1.0));
         assert_eq!(parse_render_scale("0.4"), None);
         assert_eq!(parse_render_scale("1.5"), None);
+    }
+
+    #[test]
+    fn series_s_720p_cannot_use_the_fixed_1080p_fidelityfx_tables() {
+        let output = Some((1280, 720));
+        assert_eq!(select_upscaler(needs_own_upscaler(true, output), None).unwrap(), Some(6));
+        assert!(select_upscaler(needs_own_upscaler(true, output), Some(7)).is_err());
+        assert_eq!(select_upscaler(needs_own_upscaler(true, Some((1920, 1080))), Some(7)).unwrap(), Some(7));
+        assert_eq!(select_upscaler(needs_own_upscaler(true, None), None).unwrap(), None);
+        assert_eq!(select_upscaler(needs_own_upscaler(false, output), None).unwrap(), None);
     }
 
     /// The calls and loads in the bytes compared are the ones the

@@ -23,12 +23,13 @@
 //! the list has run, and no fence behind the list is set before. What D3D12
 //! reads at the call is copied at the call: the arrays and structures passed,
 //! and the render target and depth views, whose slots may be written again
-//! right after. Objects named (pipelines, resources) must live until the list
-//! has run; a recording the title resets or releases without submitting it is
-//! not run any further.
+//! right after. Explicit guest objects and upload allocations are owned by
+//! the recording until it is abandoned or its last submitted part lands.
+//! A recording the title resets or releases without submitting it is not
+//! run any further.
 
 use super::*;
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
@@ -36,6 +37,7 @@ use crate::descriptor::RtvRecord;
 use crate::draw::{IndexView, VertexView};
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
+use windows::core::{IUnknown, Interface};
 
 /// Words after which a stream is handed to the translating threads.
 const CHUNK: usize = 1024;
@@ -58,12 +60,38 @@ pub(crate) fn wanted() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_THIN").is_some_and(|v| v == "1"))
 }
 
+/// What the stream names but does not store by value.
+#[derive(Default)]
+pub(super) struct Ownership {
+    objects: HashSet<usize, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    uploads: Vec<Upload>,
+}
+
+impl Ownership {
+    fn keep(&mut self, object: This) {
+        if !object.is_null() && self.objects.insert(object as usize) {
+            object::add_ref(object);
+        }
+    }
+}
+
+impl Drop for Ownership {
+    fn drop(&mut self) {
+        for &object in &self.objects {
+            // SAFETY: `keep` acquired one reference to this guest COM
+            // object, whose first three slots have the IUnknown ABI.
+            drop(unsafe { IUnknown::from_raw(object as *mut std::ffi::c_void) });
+        }
+    }
+}
+
 /// What a title list keeps: the recording being written and the words of it
 /// not handed over yet.
 #[derive(Default)]
 pub(super) struct Front {
     recording: Option<Arc<Recording>>,
     words: Vec<u64>,
+    ownership: Ownership,
     closed: bool,
     submitted: bool,
 }
@@ -81,6 +109,10 @@ impl Front {
         if let Some(recording) = self.recording.take()
             && !self.submitted
         {
+            if !self.closed {
+                // A worker may still be inside a call after abandonment.
+                held(&recording.inner).ownership = std::mem::take(&mut self.ownership);
+            }
             recording.abandoned.store(true, Release);
         }
         self.words.clear();
@@ -92,12 +124,17 @@ impl Front {
         self.recording = Some(Arc::new(Recording::new(kind)));
         self.closed = false;
         self.submitted = false;
+        self.ownership.keep(pipeline);
         self.put(RESET, &[pipeline as u64]);
+    }
+
+    fn open(&self) -> bool {
+        !self.closed && self.recording.is_some()
     }
 
     #[inline]
     fn put(&mut self, op: u64, args: &[u64]) {
-        if self.closed || self.recording.is_none() {
+        if !self.open() {
             return;
         }
         self.words.push(op | (args.len() as u64) << 16);
@@ -109,7 +146,7 @@ impl Front {
 
     /// [`Self::put`] of some words and then the bytes of some things.
     fn put_with(&mut self, op: u64, args: &[u64], blobs: &[&[u8]]) {
-        if self.closed || self.recording.is_none() {
+        if !self.open() {
             return;
         }
         let at = self.words.len();
@@ -150,9 +187,10 @@ impl Front {
     }
 
     fn close(&mut self) {
-        if self.closed {
+        let Some(recording) = self.recording.as_ref().filter(|_| !self.closed) else {
             return;
-        }
+        };
+        held(&recording.inner).ownership = std::mem::take(&mut self.ownership);
         self.put(CLOSE, &[]);
         self.closed = true;
         self.hand_over();
@@ -164,7 +202,7 @@ static WORDS: Mutex<Vec<Vec<u64>>> = Mutex::new(Vec::new());
 /// Recordings with words to translate.
 static READY: Mutex<VecDeque<Arc<Recording>>> = Mutex::new(VecDeque::new());
 static WORK: Condvar = Condvar::new();
-/// Lists of ours nobody uses, closed.
+/// Closed wrappers of ours nobody uses. A submitted wrapper has no host list.
 static BACKS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 /// Since the last line of the log: streams handed over; calls translated and
 /// the microseconds that took (all threads), recordings translated, and
@@ -192,6 +230,8 @@ struct Inner {
     chunks: VecDeque<Vec<u64>>,
     /// Streams translated (commands may name places in them until the end).
     kept: Vec<Vec<u64>>,
+    /// Taken from the front when it closes or abandons this recording.
+    ownership: Ownership,
     /// It is among [`READY`] or being translated.
     scheduled: bool,
     /// The title needs the open back list for a synchronous host API call.
@@ -231,7 +271,7 @@ impl Recording {
     }
 
     /// Translates what there is.
-    fn run(&self) {
+    fn run(self: &Arc<Self>) {
         loop {
             let (chunk, back) = {
                 let mut inner = held(&self.inner);
@@ -254,16 +294,51 @@ impl Recording {
             let mut inner = held(&self.inner);
             inner.kept.push(chunk);
             if closed {
-                inner.closed = true;
-                let kept = std::mem::take(&mut inner.kept);
-                self.done.store(true, Release);
-                self.moved.notify_all();
+                inner.scheduled = false;
+                if inner.waiting_for_back {
+                    self.moved.notify_all();
+                }
                 drop(inner);
-                give_back(kept);
-                STATS[2].fetch_add(1, Relaxed);
-                crate::queue::line_moved();
+                if let Some(work) = super::host_list(back).and_then(crate::host::HostList::heap_refreshes_coming) {
+                    let at = back as usize;
+                    // Keep the wrapper and its guest objects alive until
+                    // the sweep releases the callback and the list closes.
+                    let recording = self.clone();
+                    if work.after_if_pending(move || {
+                        let close = || recording.finish(at as This, false);
+                        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(close)).is_err() {
+                            crate::host::fail(format_args!("closing a translated list after a heap sweep panicked"));
+                        }
+                    }) {
+                        return;
+                    }
+                }
+                self.finish(back, true);
+                return;
             }
         }
+    }
+
+    fn finish(&self, back: This, on_translator: bool) {
+        let began = on_translator.then(std::time::Instant::now);
+        super::close(back);
+        if let Some(began) = began {
+            STATS[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+        }
+        let mut inner = held(&self.inner);
+        inner.closed = true;
+        let kept = std::mem::take(&mut inner.kept);
+        // SAFETY: only the closer touches the back list after final
+        // translation and before `done`; detach then takes its ownership.
+        unsafe {
+            (*back.cast_mut().cast::<List>()).thin_ownership = std::mem::take(&mut inner.ownership);
+        }
+        self.done.store(true, Release);
+        self.moved.notify_all();
+        drop(inner);
+        give_back(kept);
+        STATS[2].fetch_add(1, Relaxed);
+        crate::queue::line_moved();
     }
 }
 
@@ -277,6 +352,10 @@ impl Drop for Recording {
                 STATS[3].fetch_add(1, Relaxed);
                 super::close(inner.back as This);
             }
+            // An unsubmitted closed recording never went through detach.
+            // SAFETY: this is the last owner of the closed back list.
+            let back = unsafe { &mut *(inner.back as *mut List) };
+            drop(std::mem::take(&mut back.thin_ownership));
             held(&BACKS).push(inner.back);
         }
     }
@@ -294,14 +373,25 @@ fn give_back(streams: Vec<Vec<u64>>) {
 
 /// A list of ours, closed.
 fn back_list(kind: u32) -> This {
-    if let Some(back) = held(&BACKS).pop() {
-        // SAFETY: a list of ours nobody uses.
-        unsafe { (*(back as *mut List)).kind = kind };
-        return back as This;
+    let pooled = held(&BACKS).pop();
+    let back = match pooled {
+        Some(back) => back as *mut List,
+        None => Box::into_raw(super::boxed(kind, std::ptr::null(), false)),
+    };
+    // SAFETY: a new wrapper or one just taken out of the pool.
+    let list = unsafe { &mut *back };
+    list.kind = kind;
+    list.thin_back = true;
+    if list.host.is_none() {
+        let host = super::fresh_list().unwrap_or_else(|| {
+            crate::host::fail(format_args!("no host command list for threaded translation"))
+        });
+        // The stream begins with Reset. A wrapper that already has a host
+        // list came from an abandoned recording and is already closed.
+        host.close();
+        list.host = Some(host);
     }
-    let list: This = Box::into_raw(super::boxed(kind, std::ptr::null(), false)).cast_const().cast();
-    super::close(list);
-    list
+    back.cast_const().cast()
 }
 
 fn start() {
@@ -424,12 +514,18 @@ impl Word for f32 {
 /// The methods whose arguments are all plain values: the one the title calls,
 /// and the call made of it later.
 macro_rules! plain {
-    ($($op:ident $name:ident = $was:path, ($($a:ident: $t:ty),*);)*) => {
+    ($($op:ident $name:ident = $was:path, ($($a:ident: $t:ty),*) $(keeps [$($object:ident),+])?;)*) => {
         #[allow(clippy::upper_case_acronyms, non_camel_case_types)]
         #[repr(u64)]
         enum Plain { $($op),* , END }
         $(extern "system" fn $name(this: This $(, $a: $t)*) {
-            front(this).put(Plain::$op as u64, &[$(Word::word($a)),*]);
+            let front = front(this);
+            $(
+                if front.open() {
+                    $(front.ownership.keep($object);)+
+                }
+            )?
+            front.put(Plain::$op as u64, &[$(Word::word($a)),*]);
         })*
         /// Whether `op` was one of them; done on `list`.
         #[inline]
@@ -458,20 +554,20 @@ plain! {
     GRAPHICS_CONSTANT graphics_constant = state::graphics_constant, (slot: u32, value: u32, offset: u32);
     COMPUTE_VIEW compute_view = state::compute_view, (slot: u32, address: u64);
     GRAPHICS_VIEW graphics_view = state::graphics_view, (slot: u32, address: u64);
-    SET_PIPELINE set_pipeline = super::set_pipeline, (pipeline: This);
+    SET_PIPELINE set_pipeline = super::set_pipeline, (pipeline: This) keeps [pipeline];
     DRAW draw = state::draw, (vertices: u32, instances: u32, first: u32, first_instance: u32);
     DRAW_INDEXED draw_indexed = state::draw_indexed, (indices: u32, instances: u32, first: u32, base: i32, first_instance: u32);
     DISPATCH dispatch = state::dispatch, (x: u32, y: u32, z: u32);
     DISPATCH_X dispatch_x = super::dispatch_x, (x: u32, y: u32, z: u32, flags: u32);
     DISPATCH_MESH dispatch_mesh = state::dispatch_mesh, (x: u32, y: u32, z: u32);
     DISPATCH_MESH_X dispatch_mesh_x = state::dispatch_mesh_x, (x: u32, flags: u64, indirect: u64, payload: u64);
-    COPY_BUFFER copy_buffer_region = super::copy_buffer_region, (dst: This, dst_offset: u64, src: This, src_offset: u64, len: u64);
-    COPY_RESOURCE copy_resource = super::copy_resource, (dst: This, src: This);
-    COPY_RESOURCE_X copy_resource_x = super::copy_resource_x, (dst: This, src: This, flags: u32);
+    COPY_BUFFER copy_buffer_region = super::copy_buffer_region, (dst: This, dst_offset: u64, src: This, src_offset: u64, len: u64) keeps [dst, src];
+    COPY_RESOURCE copy_resource = super::copy_resource, (dst: This, src: This) keeps [dst, src];
+    COPY_RESOURCE_X copy_resource_x = super::copy_resource_x, (dst: This, src: This, flags: u32) keeps [dst, src];
     COPY_MEMORY copy_memory = super::copy_memory, (dst: u64, src: u64, len: u64, flags: u32);
-    RESOLVE resolve = super::resolve, (dst: This, dst_sub: u32, src: This, src_sub: u32, format: u32);
-    RESOLVE_QUERIES resolve_queries = super::resolve_queries, (heap: This, kind: u32, first: u32, count: u32, buffer: This, offset: u64);
-    EXECUTE_INDIRECT execute_indirect = super::execute_indirect, (signature: This, max: u32, arguments: This, offset: u64, count: This, count_offset: u64);
+    RESOLVE resolve = super::resolve, (dst: This, dst_sub: u32, src: This, src_sub: u32, format: u32) keeps [dst, src];
+    RESOLVE_QUERIES resolve_queries = super::resolve_queries, (heap: This, kind: u32, first: u32, count: u32, buffer: This, offset: u64) keeps [heap, buffer];
+    EXECUTE_INDIRECT execute_indirect = super::execute_indirect, (signature: This, max: u32, arguments: This, offset: u64, count: This, count_offset: u64) keeps [signature, arguments, count];
     WRITE32 write32 = super::write32, (address: u64, value: u32, flush: u32, flags: u32);
     WRITE64 write64 = super::write64, (address: u64, value: u64, flush: u32, flags: u32);
     WAIT_VALUE wait_value = super::wait_value, (address: u64, comparison: u32, reference: u64);
@@ -484,21 +580,20 @@ const fn after(n: u64) -> u64 {
 }
 const RESET: u64 = after(0);
 const CLOSE: u64 = after(1);
-const UPLOAD: u64 = after(2);
-const BARRIER: u64 = after(3);
-const BARRIER_GROUPS: u64 = after(4);
-const VIEWPORTS: u64 = after(5);
-const SCISSORS: u64 = after(6);
-const BLEND_FACTOR: u64 = after(7);
-const HEAPS: u64 = after(8);
-const COMPUTE_CONSTANTS: u64 = after(9);
-const GRAPHICS_CONSTANTS: u64 = after(10);
-const INDEX_BUFFER: u64 = after(11);
-const VERTEX_BUFFERS: u64 = after(12);
-const TARGETS: u64 = after(13);
-const CLEAR_RTV: u64 = after(14);
-const CLEAR_DSV: u64 = after(15);
-const COPY_TEXTURE: u64 = after(16);
+const BARRIER: u64 = after(2);
+const BARRIER_GROUPS: u64 = after(3);
+const VIEWPORTS: u64 = after(4);
+const SCISSORS: u64 = after(5);
+const BLEND_FACTOR: u64 = after(6);
+const HEAPS: u64 = after(7);
+const COMPUTE_CONSTANTS: u64 = after(8);
+const GRAPHICS_CONSTANTS: u64 = after(9);
+const INDEX_BUFFER: u64 = after(10);
+const VERTEX_BUFFERS: u64 = after(11);
+const TARGETS: u64 = after(12);
+const CLEAR_RTV: u64 = after(13);
+const CLEAR_DSV: u64 = after(14);
+const COPY_TEXTURE: u64 = after(15);
 
 /// The bytes of `count` things at `items` (none if null).
 fn bytes_of<'a, T>(items: *const T, count: usize) -> &'a [u8] {
@@ -520,15 +615,25 @@ fn at_or<T>(w: &[u64], from: usize) -> *const T {
     unsafe { w.as_ptr().add(from.min(w.len())).cast() }
 }
 
-/// A view's record as it is now (zeros for no view), so that its slot may be
-/// written again: the copy stands for the handle.
-fn record(handle: u64) -> [u64; RECORD] {
+/// Snapshot a view before its slot can be overwritten, retaining the
+/// resource in the snapshot rather than looking at the slot again later.
+fn record(ownership: &mut Ownership, handle: u64, depth: bool) -> [u64; RECORD] {
     let mut words = [0u64; RECORD];
-    if handle != 0 {
-        // SAFETY: a descriptor slot the title passes (they are larger).
+    let view = if depth {
+        crate::descriptor::dsv_record(handle)
+    } else {
+        crate::descriptor::rtv_record(handle)
+    };
+    if let Some(view) = view {
+        ownership.keep(view.resource);
+        // SAFETY: destination holds the entire copied record.
         unsafe {
-            std::ptr::copy_nonoverlapping(handle as *const u8, words.as_mut_ptr().cast(), size_of::<RtvRecord>())
-        };
+            std::ptr::copy_nonoverlapping(
+                std::ptr::from_ref(&view).cast::<u8>(),
+                words.as_mut_ptr().cast(),
+                size_of::<RtvRecord>(),
+            );
+        }
     }
     words
 }
@@ -559,7 +664,7 @@ extern "system" fn allocate_upload(this: This, size: u64, alignment: u64) -> *mu
         return std::ptr::null_mut();
     }
     let front = front(this);
-    if front.closed || front.recording.is_none() {
+    if !front.open() {
         return std::ptr::null_mut();
     }
     let Some(mut block) = Upload::new(len) else {
@@ -568,12 +673,22 @@ extern "system" fn allocate_upload(this: This, size: u64, alignment: u64) -> *mu
     let start = block.start();
     // SAFETY: the offset is below `align`, so `size` bytes fit after it.
     let place = unsafe { start.add(start.align_offset(align)) };
-    front.put(UPLOAD, &[Box::into_raw(Box::new(block)) as u64]);
+    front.ownership.uploads.push(block);
     place
 }
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
-    if !barriers.is_null() {
-        front(this).put_with(BARRIER, &[u64::from(count)], &[bytes_of(barriers, count as usize)]);
+    let front = front(this);
+    if front.open() && !barriers.is_null() {
+        // SAFETY: the title passes `count` barrier records.
+        for b in unsafe { std::slice::from_raw_parts(barriers, count as usize) } {
+            if b.kind <= 2 {
+                front.ownership.keep(b.first);
+                if b.kind == 1 {
+                    front.ownership.keep(b.second as This);
+                }
+            }
+        }
+        front.put_with(BARRIER, &[u64::from(count)], &[bytes_of(barriers, count as usize)]);
     }
     0
 }
@@ -593,8 +708,18 @@ extern "system" fn blend_factor(this: This, factor: *const [f32; 4]) {
     front(this).put_with(BLEND_FACTOR, &[u64::from(given)], &[bytes_of(factor, usize::from(given))]);
 }
 extern "system" fn heaps(this: This, count: u32, items: *const This) {
+    let front = front(this);
+    if !front.open() {
+        return;
+    }
     let count = if items.is_null() { 0 } else { count };
-    front(this).put_with(HEAPS, &[u64::from(count)], &[bytes_of(items, count as usize)]);
+    if count != 0 {
+        // SAFETY: the title passes `count` heap pointers.
+        for &heap in unsafe { std::slice::from_raw_parts(items, count as usize) } {
+            front.ownership.keep(heap);
+        }
+    }
+    front.put_with(HEAPS, &[u64::from(count)], &[bytes_of(items, count as usize)]);
 }
 fn constants(this: This, op: u64, slot: u32, count: u32, values: *const u32, offset: u32) {
     let count = if values.is_null() { 0 } else { count };
@@ -623,6 +748,10 @@ extern "system" fn vertex_buffers(this: This, start: u32, count: u32, views: *co
     );
 }
 extern "system" fn targets(this: This, count: u32, handles: *const u64, one_range: i32, depth: *const u64) {
+    let front = front(this);
+    if !front.open() {
+        return;
+    }
     let count = if handles.is_null() { 0 } else { (count as usize).min(8) };
     // SAFETY: the title passes a handle or null.
     let depth = unsafe { depth.as_ref() }.copied().unwrap_or(0);
@@ -633,11 +762,11 @@ extern "system" fn targets(this: This, count: u32, handles: *const u64, one_rang
         // of views of 128 bytes.
         let handle = unsafe { if one_range != 0 { *handles + 128 * i as u64 } else { *handles.add(i) } };
         present |= u64::from(handle != 0) << i;
-        records[i * RECORD..(i + 1) * RECORD].copy_from_slice(&record(handle));
+        records[i * RECORD..(i + 1) * RECORD].copy_from_slice(&record(&mut front.ownership, handle, false));
     }
-    records[count * RECORD..(count + 1) * RECORD].copy_from_slice(&record(depth));
+    records[count * RECORD..(count + 1) * RECORD].copy_from_slice(&record(&mut front.ownership, depth, true));
     let records = &records[..(count + 1) * RECORD];
-    front(this).put_with(
+    front.put_with(
         TARGETS,
         &[count as u64, present, u64::from(depth != 0)],
         &[bytes_of(records.as_ptr(), records.len())],
@@ -648,8 +777,12 @@ extern "system" fn clear_rtv(this: This, handle: u64, color: *const [f32; 4], co
         return;
     }
     let count = if rects.is_null() { 0 } else { count };
-    let view = record(handle);
-    front(this).put_with(
+    let front = front(this);
+    if !front.open() {
+        return;
+    }
+    let view = record(&mut front.ownership, handle, false);
+    front.put_with(
         CLEAR_RTV,
         &[u64::from(count)],
         &[bytes_of(view.as_ptr(), RECORD), bytes_of(color, 1), bytes_of(rects, count as usize)],
@@ -668,8 +801,12 @@ extern "system" fn clear_dsv(
         return;
     }
     let count = if rects.is_null() { 0 } else { count };
-    let view = record(handle);
-    front(this).put_with(
+    let front = front(this);
+    if !front.open() {
+        return;
+    }
+    let view = record(&mut front.ownership, handle, true);
+    front.put_with(
         CLEAR_DSV,
         &[u64::from(count), u64::from(flags) | u64::from(stencil) << 32, Word::word(depth)],
         &[bytes_of(view.as_ptr(), RECORD), bytes_of(rects, count as usize)],
@@ -687,8 +824,17 @@ extern "system" fn copy_texture_region(
     if dst.is_null() || src.is_null() {
         return;
     }
+    let front = front(this);
+    if !front.open() {
+        return;
+    }
+    // SAFETY: both locations are non-null and passed by the title.
+    unsafe {
+        front.ownership.keep((*dst).resource);
+        front.ownership.keep((*src).resource);
+    }
     let boxed = !source_box.is_null();
-    front(this).put_with(
+    front.put_with(
         COPY_TEXTURE,
         &[u64::from(x) | u64::from(y) << 32, u64::from(z) | u64::from(boxed) << 32],
         &[bytes_of(dst, 1), bytes_of(src, 1), bytes_of(source_box, usize::from(boxed))],
@@ -708,8 +854,8 @@ extern "system" fn copy_texture_region_x(
     copy_texture_region(this, dst, x, y, z, src, source_box);
 }
 
-/// Makes the calls of a stream on `list`: how many, and whether the last one
-/// closed it. Once `left` says so only what must not be lost is done.
+/// Makes the calls of a stream on `list`: how many, and whether it reached
+/// the closing marker. The recording is closed separately.
 fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool) {
     let (mut i, mut calls, mut closed) = (0, 0, false);
     let mut skip = left();
@@ -720,14 +866,6 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
         calls += 1;
         if calls % 64 == 0 {
             skip = left();
-        }
-        if op == UPLOAD {
-            // SAFETY: made by `allocate_upload`, named once.
-            let block = *unsafe { Box::from_raw(w[0] as *mut Upload) };
-            // SAFETY: a list of ours.
-            let uploads = unsafe { &(*list.cast::<List>()).uploads };
-            held(uploads).push(block);
-            continue;
         }
         if skip && op != CLOSE && op != RESET {
             continue;
@@ -742,10 +880,7 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
                 let allocator: This = std::ptr::NonNull::<u64>::dangling().as_ptr().cast_const().cast();
                 super::reset(list, allocator, w[0] as This);
             }
-            CLOSE => {
-                super::close(list);
-                closed = true;
-            }
+            CLOSE => closed = true,
             BARRIER => {
                 super::barrier(list, n as u32, at_or(w, 1));
             }
@@ -933,11 +1068,76 @@ mod tests {
     /// again right after.
     #[test]
     fn a_target_is_the_one_at_the_call() {
-        let mut slot = [0x5256_5476u64, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
-        let kept = record(slot.as_ptr() as u64);
-        slot[1] = 99;
-        assert_eq!(slot[1], 99);
-        assert_eq!(kept[1], 2);
-        assert_eq!(record(0), [0; RECORD]);
+        let mut slot = [0; RECORD];
+        slot[0] = u64::from(u32::from_le_bytes(*b"vRTV"));
+        slot[2] = 42;
+        let mut ownership = Ownership::default();
+        let kept = record(&mut ownership, slot.as_ptr() as u64, false);
+        slot[2] = 99;
+        assert_eq!(kept[2], 42);
+        assert_eq!(record(&mut ownership, 0, false), [0; RECORD]);
+    }
+
+    #[test]
+    fn an_abandoned_recording_keeps_objects_until_its_worker_is_done() {
+        #[repr(C)]
+        struct Resource {
+            object: Object,
+            dropped: Arc<AtomicBool>,
+        }
+        impl Drop for Resource {
+            fn drop(&mut self) {
+                self.dropped.store(true, Relaxed);
+            }
+        }
+        extern "system" fn release(this: This) -> u32 {
+            object::release_boxed::<Resource>(this)
+        }
+        static METHODS: Table<3> = Table([
+            std::ptr::null(),
+            object::add_ref as *const (),
+            release as *const (),
+        ]);
+        let dropped = Arc::new(AtomicBool::new(false));
+        let resource: This = Box::into_raw(Box::new(Resource {
+            object: Object::new(&METHODS),
+            dropped: dropped.clone(),
+        }))
+        .cast();
+        object::add_ref(resource);
+        let mut front = Front::default();
+        front.begin(0, resource);
+        let worker = front.recording.as_ref().unwrap().clone();
+        front.ownership.keep(resource); // the same object occurs in another call
+        assert_eq!(release(resource), 1);
+        drop(front);
+        assert!(!dropped.load(Relaxed));
+        drop(worker);
+        assert!(dropped.load(Relaxed));
+    }
+
+    #[test]
+    fn submitting_a_thin_backend_leaves_no_native_list_parked_in_it() {
+        if crate::host::host().is_none() {
+            return;
+        }
+        for split in [false, true] {
+            let back = back_list(0);
+            // SAFETY: this test owns the wrapper taken from the pool.
+            let owner = unsafe { Box::from_raw(back.cast_mut().cast::<List>()) };
+            let native = crate::list::host_list(back).unwrap().list.as_raw();
+            let (lists, order) = if split {
+                let mut parts = crate::list::detach_parts(&[back]);
+                assert_eq!(parts.len(), 1);
+                let (_, lists, order) = parts.pop().unwrap();
+                (lists, order)
+            } else {
+                crate::list::detach(&[back])
+            };
+            assert_eq!(order, [0]);
+            assert_eq!(lists[0].host().list.as_raw(), native);
+            assert!(crate::list::host_list(back).is_none());
+            drop(owner);
+        }
     }
 }

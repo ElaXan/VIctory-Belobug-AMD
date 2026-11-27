@@ -28,6 +28,9 @@
 //! - a number: that share of the estimate (1: all of it).
 //! - `constant:<level>`: the constant, as beloooo's fork has it.
 //!
+//! `VICTORY_AMBIENT_LOW_RES=1` reduces the directional probe grid from
+//! 160x90 to 80x45; the radiance inputs and the depth-aware resolve stay.
+//!
 //! `VICTORY_AMBIENT_SHADE=<strength>,<radius in metres>` sets the creases.
 //!
 //! The air of a room is lit by the same probes: without rays they hold the
@@ -71,7 +74,21 @@ pub(crate) fn role(container: &[u8]) -> Option<Role> {
 /// and reads the scene's depth, and where the other writes the light of
 /// visible surfaces: root parameter and place in its table, in dwords.
 pub(crate) const LIGHT: (u8, u32) = (1, 176);
-pub(crate) const DEPTH: (u8, u32) = (0, 464);
+/// Resolve inputs that can describe the same scene depth-stencil texture.
+/// Select by the view's format, not by the resource's typeless format.
+pub(crate) const DEPTH: [(u8, u32); 2] = [(0, 464), (0, 688)];
+
+/// A two-dimensional view of the depth plane, sampleable as `float` in the
+/// stand-in. A stencil SRV of the same resource instead returns integers.
+pub(crate) fn depth_view(words: &[u32; 10]) -> bool {
+    let [format, dimension, mapping, _, mip, _, plane, ..] = *words;
+    let format = crate::resource::pc_format(format);
+    dimension == D3D12_SRV_DIMENSION_TEXTURE2D.0 as u32
+        && mip == 0
+        && plane == 0
+        && mapping & 7 == 0
+        && matches!(format, 21 | 41 | 46 | 56) // Float or UNORM depth-plane formats.
+}
 pub(crate) const RADIANCE: (u8, u32) = (1, 16);
 /// Where the light the air scatters is.
 pub(crate) const AIR: (u8, u32) = (1, 32);
@@ -203,8 +220,7 @@ const SOURCE: &str = r#"
 #define CX 64
 #define CY 36
 #define CELLS (CX * CY)
-#define PX 160
-#define PY 90
+// PX and PY are supplied by the host for the selected probe grid.
 cbuffer Set : register(b0) {
     float level; float constant; float strength; float radius;
     float near; float tan_y; uint width; uint height;
@@ -279,6 +295,7 @@ void place(uint3 at : SV_DispatchThreadID) {
 [RootSignature(RS)]
 [numthreads(8, 2, 1)]
 void gather(uint3 at : SV_DispatchThreadID) {
+    if (at.x >= PX || at.y >= PY) return;
     float2 size = float2(width, height);
     float3 p = seen(int2((float2(at.xy) + 0.5) * size / float2(PX, PY)), size);
     float r2 = 0.25 + 0.0025 * p.z * p.z;
@@ -431,7 +448,8 @@ void raise(uint3 at : SV_DispatchThreadID) {
 /// Bytes of the cells' buffer and of the points'.
 const CELLS: u64 = 64 * 36;
 const CELL_BYTES: u64 = (2 * CELLS + 1) * 16;
-const POINT_BYTES: u64 = 160 * 90 * 48;
+const PROBES: [u32; 2] = [160, 90];
+const LOW_RES_PROBES: [u32; 2] = [80, 45];
 /// Where the slow mean is among the cells (float4s).
 pub(crate) const CELLS_AT: u32 = CELLS as u32;
 
@@ -444,6 +462,7 @@ struct Pass {
     raise: ID3D12PipelineState,
     air: ID3D12PipelineState,
     cells: ID3D12Resource,
+    grid: [u32; 2],
     points: ID3D12Resource,
     stats: ID3D12Resource,
 }
@@ -452,10 +471,19 @@ unsafe impl Send for Pass {}
 // SAFETY: as above.
 unsafe impl Sync for Pass {}
 
-fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -> windows::core::Result<Pass> {
+fn make(
+    device: &ID3D12Device,
+    buffer: impl Fn(u64) -> Option<ID3D12Resource>,
+    grid: [u32; 2],
+) -> windows::core::Result<Pass> {
+    let [width, height] = grid;
     let mut root: Option<ID3D12RootSignature> = None;
     let mut pipeline = |part: &str, entry| -> windows::core::Result<ID3D12PipelineState> {
-        let code = crate::host::compile(&format!("#define {part}\n{SOURCE}"), entry, s!("cs_5_1"))?;
+        let code = crate::host::compile(
+            &format!("#define {part}\n#define PX {width}\n#define PY {height}\n{SOURCE}"),
+            entry,
+            s!("cs_5_1"),
+        )?;
         // SAFETY: the root signature is inside the shader; plain creations.
         unsafe {
             if root.is_none() {
@@ -485,7 +513,8 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
         raise,
         air,
         cells: made(CELL_BYTES)?,
-        points: made(POINT_BYTES)?,
+        grid,
+        points: made(u64::from(width) * u64::from(height) * 48)?,
         stats: made(256)?,
     })
 }
@@ -494,7 +523,8 @@ fn pass() -> Option<&'static Pass> {
     static PASS: OnceLock<Option<Pass>> = OnceLock::new();
     PASS.get_or_init(|| {
         let host = host()?;
-        make(&host.device, |bytes| host.uav_buffer(bytes))
+        let grid = if std::env::var_os("VICTORY_AMBIENT_LOW_RES").is_some_and(|v| v == "1") { LOW_RES_PROBES } else { PROBES };
+        make(&host.device, |bytes| host.uav_buffer(bytes), grid)
             .inspect_err(|e| tracing::warn!(error = %e, "no stand-in for the indirect light"))
             .ok()
     })
@@ -524,8 +554,8 @@ static KEPT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(
 pub(crate) struct Views {
     /// The image the title's program just wrote.
     pub(crate) image: D3D12_GPU_DESCRIPTOR_HANDLE,
-    /// The scene's depth, for [`Role::Resolve`].
-    pub(crate) depth: D3D12_GPU_DESCRIPTOR_HANDLE,
+    /// The scene's depth, bound only for [`Role::Resolve`].
+    pub(crate) depth: Option<D3D12_GPU_DESCRIPTOR_HANDLE>,
     /// The size of the image, and how many slices it has.
     pub(crate) size: [u32; 2],
     pub(crate) slices: u32,
@@ -555,7 +585,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
         let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
         if *said < 4 {
             *said += 1;
-            tracing::info!(?role, size = ?views.size, level, constant, "a stand-in for the indirect light");
+            tracing::info!(?role, size = ?views.size, probes = ?pass.grid, level, constant, "a stand-in for the indirect light");
         }
     }
     list.keep(&pass.cells);
@@ -578,13 +608,15 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[14] = (frame_ms(role) / 1000.0).to_bits();
     let l = &list.list;
     // SAFETY: an open list with the heap of the views set; the title's
-    // program has just used both views, so their textures are in the states
-    // these views need; buffers the list keeps.
+    // program used the image and, for Resolve, the depth in the states
+    // these views need. The list keeps the buffers.
     unsafe {
         uav_barrier(l);
         l.SetComputeRootSignature(&pass.root);
         l.SetComputeRoot32BitConstants(0, 15, words.as_ptr().cast(), 0);
-        l.SetComputeRootDescriptorTable(1, views.depth);
+        if let Some(depth) = views.depth {
+            l.SetComputeRootDescriptorTable(1, depth);
+        }
         l.SetComputeRootDescriptorTable(2, views.image);
         l.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());
         l.SetComputeRootUnorderedAccessView(4, pass.points.GetGPUVirtualAddress());
@@ -604,7 +636,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
             Role::Resolve => {
                 if constant == 0.0 {
                     run(&pass.place, 8, 9, 1);
-                    run(&pass.gather, 20, 45, 1);
+                    run(&pass.gather, pass.grid[0].div_ceil(8), pass.grid[1].div_ceil(2), 1);
                 }
                 run(&pass.raise, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
             }
@@ -635,12 +667,23 @@ mod tests {
         assert_eq!(role(b"CS_TemporalResolve"), None);
     }
 
+    #[test]
+    fn resolve_depth_rejects_the_stencil_view_of_the_same_texture() {
+        let srv = |format, plane| [format, 4, 5768, 0, 0, 1, plane, 0, 0, 0];
+        assert!(depth_view(&srv(21, 0)));
+        assert!(depth_view(&srv(119, 0)));
+        assert!(!depth_view(&srv(22, 1)));
+        assert!(!depth_view(&srv(120, 1)));
+    }
+
     /// The passes compile with the system's compiler and the host takes them.
     #[test]
     fn the_passes_build() {
         let Some(host) = host() else {
             return;
         };
-        make(&host.device, |bytes| host.uav_buffer(bytes)).expect("the passes");
+        for grid in [PROBES, LOW_RES_PROBES] {
+            make(&host.device, |bytes| host.uav_buffer(bytes), grid).expect("the passes");
+        }
     }
 }
