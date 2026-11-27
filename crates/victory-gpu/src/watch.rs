@@ -1616,6 +1616,16 @@ impl<'a> Claims<'a> {
         Self { waited: blocks, tried: Vec::new() }
     }
 
+    /// Claims a single block without allocating or waiting for its owner.
+    fn try_single(block: &'a [usize; 1]) -> Option<Self> {
+        if BUSY.try_set(block[0]) {
+            Some(Self { waited: block, tried: Vec::new() })
+        } else {
+            port6_count(P6_CLAIMS_MISSED, 1);
+            None
+        }
+    }
+
     /// The claim of `block` if it is free; nothing waited for.
     fn try_one(&mut self, block: usize) -> bool {
         let got = BUSY.try_set(block);
@@ -2930,9 +2940,11 @@ fn guard_shared(first: usize, last: usize, came: &[(usize, bool)], rest: std::ti
             if g.clean.contains(block) {
                 continue;
             }
-            // (No other claim is held here.)
+            // This block is already in `written`. If its protection or
+            // alias coverage is being changed, report it dirty and let the
+            // next refresh check it again instead of blocking a remap.
             let single = [block];
-            let mut claims = Claims::wait_for(&single);
+            let Some(mut claims) = Claims::try_single(&single) else { continue };
             if g.protected.contains(block) && !g.clean.contains(block) && cover(&g, block, block + 1, Some(&mut claims)) {
                 g.clean.insert(block);
             }
@@ -4832,6 +4844,30 @@ mod tests {
         assert_eq!(guard(guarded, guarded + SIZE), Some(vec![pages(1)]));
         assert_eq!(guard(guarded, guarded + SIZE), Some(Vec::new()));
         drop_views(section, &[guarded, other], SIZE);
+    }
+
+    #[test]
+    fn refresh_reports_a_busy_alias_dirty_without_waiting_for_its_claim() {
+        let (section, one, two) = two_views(BLOCK);
+        // Guarding the first view protects the other without marking its
+        // copy clean. Another guard operation owns that view's claim.
+        assert_eq!(guard(one, one + BLOCK), Some(vec![one / PAGE]));
+        let blocks = [two / BLOCK];
+        let claim = Claims::wait_for(&blocks);
+        let (send, recv) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            PORT_GUARD_IN_TEST.set(true);
+            send.send(guard(two, two + BLOCK)).unwrap();
+        });
+        let while_busy = recv.recv_timeout(std::time::Duration::from_secs(2));
+        drop(claim);
+        worker.join().unwrap();
+        let after_release = guard(two, two + BLOCK);
+        let after_refresh = guard(two, two + BLOCK);
+        drop_views(section, &[one, two], BLOCK);
+        assert_eq!(while_busy.unwrap(), Some(vec![two / PAGE]));
+        assert_eq!(after_release, Some(vec![two / PAGE]));
+        assert_eq!(after_refresh, Some(Vec::new()));
     }
 
     /// A view of guarded pages is mapped anew: it is writable, so the
