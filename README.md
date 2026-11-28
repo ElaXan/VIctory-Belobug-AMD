@@ -120,6 +120,9 @@ Placed textures are queued again when a direct GPU landing or kernel write
 changes their bytes through a sibling mapping. `VICTORY_TEXTURE_ALIASES=0`
 disables these additional notifications for diagnosis; it does not change ray
 tracing or the buffer write watch.
+Bursts of remaps are coalesced rather than discarded when the texture
+journal reaches its limit. The pass collects affected slots without a
+temporary allocation for each remap range.
 
 The preset also makes title buffers from 1 MiB eligible for local VRAM, with
 a 1 GiB allowance for their GPU copies (not including comparison buffers).
@@ -129,30 +132,86 @@ snapshots before submission. Residency checks still apply.
 The buffer refresh path walks journal shards without allocating a list of
 shards for each look, processes guard flags a word at a time, and skips
 pages with no writes when a previous refresh already covers the range.
-Clean checks read page and range coverage under one lock, and skip scanning
-a journal shard when the copy is at least as recent as its newest write.
+Clean checks read page and range coverage under one lock. Short ranges
+use the journal's 1 MiB chunk summaries to avoid unnecessary page lookups.
+Pending-write scans walk sorted notes once, and adjacent dirty subpages
+become one copy run without visiting clean subpages.
 Dirty-page handling reuses the guard's page list for journaling and
 publication, and avoids retrying an identical one-block protection change.
+The physical-page index keeps up to two mapped addresses inline, avoiding
+per-page allocations for ordinary mappings and one sibling view.
+Ordinary 64 KiB remaps also clear guard and view bookkeeping without
+allocating temporary block lists; descriptor notifications are unchanged.
 Small refresh batches drop ranges already known clean before dispatch;
 larger batches group range checks across the refresh workers.
+Parallel refresh, fill, and texture batches keep their backing allocations
+for later flushes in the same submission. The worker queue tracks completion
+without allocating a second closure for each job.
 Bindless buffer refresh planning visits occupied view slots in slot order,
 while still rechecking each stripe for views of released or remapped buffers.
 Sweep workers reuse their result buffers and apply the results in slot
 order. Comparing a slot with the copy it references does not take an
 extra resource reference.
+First-use system-memory copies of different registered buffers can be
+allocated in parallel. Each registration still publishes one copy, after
+its mapping fence; local VRAM budget checks and in-place placement retain
+their synchronization.
+First-use copies of ordinary loose-memory windows also allocate outside
+the cache lock. Requests in the same cell still share a copy, with
+unchanged placement, window selection, and refresh rules.
+Shared system-memory buffers are made resident by committed resource
+creation; their GPU mapping fence still completes before descriptor use.
+Buffer refresh lookup decodes each view once for both its resource extent
+and its element range.
+Host descriptor writes derive stride and integer-format flags from the
+same view decode. Buffer sweep notifications and refresh coverage are unchanged.
+Present uses private descriptors and no longer waits for the title's
+descriptor journal. Normal screenshots wait for the present's GPU fence
+on a capture worker; listed diagnostic probes and target dumps still
+wait when their data is needed.
+Host buffer views cache immutable resource bounds and UAV capability,
+and only query the GPU address when shifting a raw twin needs it.
+Per-shader first-bind tracing is off by default. Enable it in diagnostics
+builds with `VICTORY_LOG=info,victory_gpu::pipeline::first_bind=debug`.
+With generic in-place placement off, remaps above the 32-bit graphics
+heap skip the placed-shadow retirement scan. Remaps that retire no
+registered buffer leave the per-thread buffer lookup cache valid.
 Placed descriptor shapes are published once and read without the
 resource-view registry lock. Resource-backed descriptors still check
 their generation so released resources cannot be resolved again.
+Descriptor fallback still checks and mirrors missed records, and counts
+every miss in the frame summaries. Individual warnings are sampled across
+the run rather than restarting the warning burst each frame.
+Marked runs and fallback pages now give each slot to just one descriptor
+worker. Marked slots covered by a page are neither copied twice nor
+counted as missed records.
+Descriptor workers reuse their page-read and comparison buffers across jobs.
 If a thin list reaches its final close before the bindless sweep finishes,
 the sweep completes the native close. The translation worker can start
 another list, but the submit queue still waits for the closed list.
-Submission preparation folds buffer refreshes by copy in one pass instead
-of collecting and looking up the touches again. Refreshes after a shader
-write in the same submission part stay at their original boundary.
+Recycled host command lists reuse their deferred-work collections, but
+drop every recorded operation and resource reference at the same boundary.
+Submission preparation folds write-watch spans and upfront buffer refreshes
+by copy in one pass. Refreshes after a shader write in the same submission
+part stay at their original boundary and still contribute to write watching.
+The submission lane reuses buffer-refresh and texture staging scratch
+collections without carrying any recorded work across submissions.
+Adjacent GPU buffer-compare pieces share a dispatch; different declared
+byte ranges in one piece share its result but retain their copy-back bounds.
+Nonadjacent dirty piece runs in one buffer can also share a rehash
+dispatch. Only the sent-up pieces get new baseline hashes.
+When the submission lane joins adjacent parts, it reuses the accumulated
+write ranges for dependency checks instead of rescanning the earlier lists.
 Snapshot preparation walks sorted GPU-write ranges without allocating gap
 lists, and does not touch the snapshot when earlier writes cover the range.
 The in-flight write scan indexes only copies with pending GPU writes; idle
 copies also skip the pending-range lock during refresh.
+Resources made resident concurrently can share one GPU mapping fence
+during streaming bursts. They still wait for a fence submitted after their
+own residency call before any descriptor can refer to them.
+Indirect argument batches bind recent source copies without allocating a
+temporary list. Their clamp skips empty workgroups and reads and writes
+exactly the words of each record; its budget and synchronization are unchanged.
 
 Use `-Performance -More @{VICTORY_OUTPUT='1920x1080'; VICTORY_AMBIENT_LOW_RES='0'}`
 to restore output and lighting detail. The title's shipped Series S FidelityFX

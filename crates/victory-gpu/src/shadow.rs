@@ -19,7 +19,7 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
-use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
+use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, ID3D12Resource};
 
 use crate::host::{HostList, host};
 use crate::watch::PAGE;
@@ -32,8 +32,8 @@ pub(crate) struct Shadow {
     landings: Mutex<Vec<u64>>,
     /// Whether any is.
     landing: std::sync::atomic::AtomicBool,
-    /// The bytes of `buffer`, once asked.
-    width: std::sync::OnceLock<u64>,
+    /// Immutable descriptor bounds and UAV capability, queried on first use.
+    view_limits: std::sync::OnceLock<(u64, bool)>,
     pub(crate) buffer: ID3D12Resource,
     data: *mut u8,
     gpu: u64,
@@ -449,6 +449,10 @@ fn card_room_for(size: u64) -> Option<ID3D12Resource> {
     if !host.card_ready() {
         return None;
     }
+    // Keep the budget check and local allocation together even when
+    // different registered buffers get their system-memory copies in parallel.
+    static LOCAL_ALLOCATION: Mutex<()> = Mutex::new(());
+    let _allocation = LOCAL_ALLOCATION.lock().unwrap_or_else(|e| e.into_inner());
     // Only while the card has room: with this copy on it, a fifth of the
     // budget the system gives us must still be free. Copies are made when
     // the world loads, before the textures fill the card; the texture
@@ -1563,11 +1567,28 @@ pub(crate) fn wide_back() -> bool {
 }
 
 type Job = Box<dyn FnOnce() + Send>;
+type Completion = Arc<(Mutex<usize>, std::sync::Condvar)>;
+
+struct QueuedJob {
+    job: Job,
+    left: Completion,
+}
+
+impl QueuedJob {
+    fn run(self) {
+        (self.job)();
+        let mut n = self.left.0.lock().unwrap_or_else(|e| e.into_inner());
+        *n -= 1;
+        if *n == 0 {
+            self.left.1.notify_all();
+        }
+    }
+}
 
 /// Threads kept for [`wide`]: what they are to do, and the word that there
 /// is something.
 struct Workers {
-    jobs: Mutex<std::collections::VecDeque<Job>>,
+    jobs: Mutex<std::collections::VecDeque<QueuedJob>>,
     more: std::sync::Condvar,
     /// How many jobs there are, for [`spin`].
     there: std::sync::atomic::AtomicUsize,
@@ -1592,7 +1613,9 @@ fn spin(there: impl Fn() -> bool) {
 
 /// How many threads are kept for [`wide`].
 fn wide_threads() -> usize {
-    std::thread::available_parallelism().map_or(4, |n| n.get() / 4).clamp(2, 6)
+    static THREADS: std::sync::LazyLock<usize> =
+        std::sync::LazyLock::new(|| std::thread::available_parallelism().map_or(4, |n| n.get() / 4).clamp(2, 6));
+    *THREADS
 }
 
 fn workers() -> &'static Workers {
@@ -1623,7 +1646,7 @@ fn workers() -> &'static Workers {
                         }
                     };
                     let _working = crate::timeline::span("a job for another thread");
-                    job();
+                    job.run();
                 }
             });
         }
@@ -1633,8 +1656,10 @@ fn workers() -> &'static Workers {
 
 /// Runs `jobs` on the kept threads and on this one, and returns when all
 /// of them are done. The jobs copy and compare memory; they do not panic.
-fn wide(jobs: Vec<Job>) {
-    if jobs.len() < 2 {
+fn wide(jobs: impl IntoIterator<Item = Job, IntoIter: ExactSizeIterator>) {
+    let jobs = jobs.into_iter();
+    let count = jobs.len();
+    if count < 2 {
         for job in jobs {
             job();
         }
@@ -1642,21 +1667,11 @@ fn wide(jobs: Vec<Job>) {
     }
     let workers = workers();
     let _wide = crate::timeline::span("work spread over threads");
-    let left = Arc::new((Mutex::new(jobs.len()), std::sync::Condvar::new()));
+    let left = Arc::new((Mutex::new(count), std::sync::Condvar::new()));
     {
         let mut queue = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
-        for job in jobs {
-            let left = left.clone();
-            workers.there.fetch_add(1, Ordering::AcqRel);
-            queue.push_back(Box::new(move || {
-                job();
-                let mut n = left.0.lock().unwrap_or_else(|e| e.into_inner());
-                *n -= 1;
-                if *n == 0 {
-                    left.1.notify_all();
-                }
-            }));
-        }
+        queue.extend(jobs.map(|job| QueuedJob { job, left: left.clone() }));
+        workers.there.fetch_add(count, Ordering::AcqRel);
     }
     workers.more.notify_all();
     loop {
@@ -1664,7 +1679,7 @@ fn wide(jobs: Vec<Job>) {
         match job {
             Some(job) => {
                 workers.there.fetch_sub(1, Ordering::AcqRel);
-                job()
+                job.run();
             }
             None => break,
         }
@@ -1682,28 +1697,36 @@ pub(crate) fn wide_run(jobs: Vec<Box<dyn FnOnce() + Send>>) {
     wide(jobs);
 }
 
-/// Calls `work` with every number under `n`, on the kept threads and on
-/// this one, the next number to whichever is free: for thousands of small
-/// pieces of work, where a job each ([`wide`]) is mostly the jobs' queue.
-pub(crate) fn wide_each(n: usize, work: impl Fn(usize) + Send + Sync + 'static) {
-    let next = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let work = Arc::new(work);
+/// Calls `work` for every index below `n`, sharing `data` with the workers.
+/// Returns the same data after the last job, so callers can reuse its storage.
+pub(crate) fn wide_each<T: Send + Sync + 'static>(
+    n: usize,
+    data: T,
+    work: impl Fn(&T, usize) + Send + Sync + 'static,
+) -> T {
+    if n < 2 {
+        if n == 1 {
+            work(&data, 0);
+        }
+        return data;
+    }
+    let batch = Arc::new((std::sync::atomic::AtomicUsize::new(0), data, work));
     let threads = (wide_threads() + 1).min(n);
-    let jobs = (0..threads)
-        .map(|_| {
-            let (next, work) = (next.clone(), work.clone());
-            Box::new(move || {
-                loop {
-                    let i = next.fetch_add(1, Ordering::Relaxed);
-                    if i >= n {
-                        break;
-                    }
-                    work(i);
+    wide((0..threads).map(|_| {
+        let batch = batch.clone();
+        Box::new(move || {
+            let (next, data, work) = &*batch;
+            loop {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                if i >= n {
+                    break;
                 }
-            }) as Job
-        })
-        .collect();
-    wide(jobs);
+                work(data, i);
+            }
+        }) as Job
+    }));
+    // Each queued closure is consumed before it signals completion.
+    Arc::into_inner(batch).expect("all indexed jobs finished").1
 }
 
 /// About this many bytes to a piece of work for [`wide`].
@@ -1895,7 +1918,7 @@ pub(crate) fn back_line(frames: f64) {
 
 #[cfg(test)]
 mod wide_tests {
-    use super::{Job, PIECE, WIDE_JOB, copy_jobs, find_pieces, wide};
+    use super::{Job, PIECE, WIDE_JOB, copy_jobs, find_pieces, wide, wide_each};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -1915,6 +1938,22 @@ mod wide_tests {
                 .collect();
             wide(jobs);
             assert_eq!(ran.load(Ordering::Relaxed), n * (n + 1) / 2, "{n} jobs");
+        }
+    }
+
+    #[test]
+    fn nested_indexed_jobs_finish_before_returning_their_data() {
+        for n in [0, 1, 24] {
+            let data = (0..n).map(|_| AtomicUsize::new(0)).collect::<Vec<_>>();
+            let data = wide_each(n, data, |data, i| {
+                let inner = wide_each(7, AtomicUsize::new(0), |sum, j| {
+                    sum.fetch_add(j + 1, Ordering::Relaxed);
+                });
+                data[i].fetch_add(inner.into_inner() + i, Ordering::Relaxed);
+            });
+            for (i, sum) in data.into_iter().enumerate() {
+                assert_eq!(sum.into_inner(), 28 + i);
+            }
         }
     }
 
@@ -2841,17 +2880,22 @@ mod piece_tests {
 /// merged nor a reason to settle; the refresh leaves such ranges alone, and
 /// shaders read zeros there (fxceless/victory-fork#206: missing geometry
 /// with `VICTORY_LATE_WAIT`/`VICTORY_RELAY`).
-fn stale_pages_in(base: usize, copied: &[u64], a: usize, e: usize, written: &[(usize, u64)]) -> Vec<usize> {
-    (a / PAGE..e.div_ceil(PAGE))
-        .filter(|&page| page >= base)
-        .filter(|&page| match copied.get(page - base) {
-            None => false,
-            Some(0) => true,
-            Some(&at) => written
-                .binary_search_by_key(&page, |&(p, _)| p)
-                .is_ok_and(|i| written[i].1 > at),
-        })
-        .collect()
+fn stale_pages_in<'a>(
+    base: usize,
+    copied: &'a [u64],
+    a: usize,
+    e: usize,
+    written: &'a [(usize, u64)],
+) -> impl Iterator<Item = usize> + 'a {
+    let first = (a / PAGE).max(base);
+    let last = e.div_ceil(PAGE).min(base + copied.len());
+    let skip = written.partition_point(|&(page, _)| page < first);
+    let mut notes = written[skip..].iter().peekable();
+    (first..last).filter(move |&page| {
+        let at = copied[page - base];
+        let note = notes.next_if(|&&(p, _)| p == page);
+        at == 0 || note.is_some_and(|&(_, write)| write > at)
+    })
 }
 
 /// Dirty runs cut to the refresh, with their old generations for subpage
@@ -2919,8 +2963,13 @@ fn by_parts(runs: Vec<(usize, usize, bool)>, pages: &[(usize, u64)], parts: &[u1
             continue;
         }
         while let Some((&(page, _), &parts)) = pages.next_if(|((page, _), _)| page * PAGE < to) {
-            for k in (0..16).filter(|k| parts >> k & 1 != 0) {
-                let (a, b) = ((page * PAGE + k * PART).max(from), (page * PAGE + (k + 1) * PART).min(to));
+            let mut bits = u32::from(parts);
+            while bits != 0 {
+                let first = bits.trailing_zeros();
+                let past = first + (!(bits >> first)).trailing_zeros();
+                bits &= u32::MAX << past;
+                let start = page * PAGE;
+                let (a, b) = ((start + first as usize * PART).max(from), (start + past as usize * PART).min(to));
                 if a >= b {
                     continue;
                 }
@@ -3035,10 +3084,13 @@ mod stale_tests {
         // Page 0x101 was never taken; page 0x102 was written after it was
         // taken, page 0x103 before.
         let written = [(0x102, 6), (0x103, 4)];
-        assert_eq!(stale_pages_in(base, &copied, at(0x100), at(0x104), &written), [0x101, 0x102]);
+        assert!(stale_pages_in(base, &copied, at(0x100), at(0x104), &written).eq([0x101, 0x102]));
         // Part of a page counts as the page; pages outside the copy do not.
-        assert_eq!(stale_pages_in(base, &copied, at(0x101) + 8, at(0x101) + 16, &[]), [0x101]);
-        assert!(stale_pages_in(base, &copied, at(0x104), at(0x106), &[(0x104, 9)]).is_empty());
+        assert!(stale_pages_in(base, &copied, at(0x101) + 8, at(0x101) + 16, &[]).eq([0x101]));
+        assert_eq!(stale_pages_in(base, &copied, at(0x104), at(0x106), &[(0x104, 9)]).next(), None);
+        // Earlier notes and notes at uncopied pages must not hide later writes.
+        let written = [(0xff, 7), (0x101, 7), (0x103, 7), (0x104, 9)];
+        assert!(stale_pages_in(base, &copied, at(0x101), at(0x105), &written).eq([0x101, 0x103]));
     }
 }
 
@@ -3216,8 +3268,7 @@ pub(crate) fn let_go_idle() {
     for shadow in gone {
         LET_GO[0].fetch_add(1, Ordering::Relaxed);
         LET_GO[1].fetch_add(shadow.len, Ordering::Relaxed);
-        // Nothing runs now and nothing names it: freed at once unless a
-        // submission is running after all.
+        // Keep it until queued and in-flight submissions are done.
         crate::host::retire(shadow);
     }
 }
@@ -3334,8 +3385,15 @@ impl Shadow {
 
     /// The bytes of the host buffer.
     pub(crate) fn width(&self) -> u64 {
-        // SAFETY: a live buffer.
-        *self.width.get_or_init(|| unsafe { self.buffer.GetDesc() }.Width)
+        self.view_limits().0
+    }
+
+    pub(crate) fn view_limits(&self) -> (u64, bool) {
+        *self.view_limits.get_or_init(|| {
+            // SAFETY: a live, immutable D3D12 resource description.
+            let desc = unsafe { self.buffer.GetDesc() };
+            (desc.Width, desc.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS))
+        })
     }
 
     fn new(buffer: ID3D12Resource, data: *mut u8, gpu: u64, start: u64, len: u64) -> Shadow {
@@ -3345,7 +3403,7 @@ impl Shadow {
         Shadow {
             landings: Mutex::default(),
             landing: Default::default(),
-            width: Default::default(),
+            view_limits: Default::default(),
             buffer,
             data,
             gpu,
@@ -3837,7 +3895,7 @@ impl Shadow {
         let base = start / PAGE;
         let coverage = self.coverage.lock().unwrap_or_else(|e| e.into_inner());
         busy.into_iter().any(|(a, e)| match crate::watch::asked(a, e) {
-            Some((_, written)) => !stale_pages_in(base, &coverage.pages, a, e, &written).is_empty(),
+            Some((_, written)) => stale_pages_in(base, &coverage.pages, a, e, &written).next().is_some(),
             None => true,
         })
     }
@@ -3901,7 +3959,7 @@ impl Shadow {
             let t = under_ns(0, t);
             let stale: Vec<usize> = {
                 let coverage = self.coverage.lock().unwrap_or_else(|e| e.into_inner());
-                stale_pages_in(base, &coverage.pages, a, e, &written)
+                stale_pages_in(base, &coverage.pages, a, e, &written).collect()
             };
             UNDER_NS[8].fetch_add(stale.len() as u64, Ordering::Relaxed);
             let t = under_ns(1, t);
@@ -4309,7 +4367,7 @@ impl Shadow {
             }
         }
         let this = std::ptr::from_ref(self) as usize;
-        wide_each(parts.len(), move |i| {
+        wide_each(parts.len(), parts, move |parts, i| {
             // SAFETY: `wide_each` returns when every part is done, before
             // the borrow of `self` ends. The parts lie apart.
             let this = unsafe { &*(this as *const Shadow) };
@@ -5143,6 +5201,9 @@ mod land_tests {
 struct Entry {
     end: u64,
     shadow: Option<Arc<Shadow>>,
+    /// Coordinates the first copy, and identifies this registration if the
+    /// title releases and reuses the same resource and address during allocation.
+    building: Option<Arc<Mutex<()>>>,
 }
 
 /// Title buffers by (start address, resource), with their copy once made.
@@ -5222,6 +5283,7 @@ pub(crate) fn register(resource: usize, start: u64, len: u64) {
         Entry {
             end: start + len,
             shadow: None,
+            building: None,
         },
     );
 }
@@ -5235,7 +5297,7 @@ pub(crate) fn unregister(resource: usize, start: u64) {
 /// its copy (diagnostics: which buffer a dropped program's root view names).
 #[cfg(feature = "diagnostics")]
 pub(crate) fn extent(address: u64) -> Option<(u64, u64)> {
-    buffers()
+    buffers_read()
         .range(..=(address, usize::MAX))
         .rev()
         .take(64)
@@ -5261,9 +5323,17 @@ pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
     }
     {
         // As `lookup` finds a buffer: among the 256 that start below.
-        let mut map = buffers();
+        let mut map = BUFFERS.write().unwrap_or_else(|e| e.into_inner());
+        let mut invalidated = false;
         for (_, entry) in map.range_mut(..(end, 0)).rev().take(256) {
             if entry.end > at && entry.shadow.as_ref().is_some_and(|s| s.place.is_some()) {
+                // Cached registered lookups may bypass this lock. Invalidate
+                // before the first removal, but not for an unrelated remap
+                // or one that only retires windows outside the registry.
+                if !invalidated {
+                    BUFFERS_CHANGED.fetch_add(1, Ordering::SeqCst);
+                    invalidated = true;
+                }
                 gone.extend(entry.shadow.take());
             }
         }
@@ -5317,10 +5387,14 @@ pub(crate) fn find_any(address: u64, len: u64) -> Option<Arc<Shadow>> {
     lookup(address, len, true)
 }
 
+fn covering(map: &BTreeMap<(u64, usize), Entry>, address: u64, end: u64) -> Option<(&(u64, usize), &Entry)> {
+    map.range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end)
+}
+
 /// The copy [`find`] gives for a range inside a title buffer, if it was made.
 pub(crate) fn peek(address: u64, len: u64) -> Option<Arc<Shadow>> {
     let end = address.checked_add(len.max(1))?;
-    buffers_read().range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end).and_then(|(_, e)| e.shadow.clone())
+    covering(&buffers_read(), address, end).and_then(|(_, e)| e.shadow.clone())
 }
 
 fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
@@ -5331,7 +5405,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
     let end = address.checked_add(len.max(1))?;
     {
         let map = buffers_read();
-        match map.range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end) {
+        match covering(&map, address, end) {
             // The copy is made already (nearly always).
             Some((_, Entry { shadow: Some(shadow), .. })) => {
                 if quick {
@@ -5347,86 +5421,116 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
             }
         }
     }
-    let mut map = buffers();
-    let key = map
-        .range(..=(address, usize::MAX))
-        .rev()
-        .take(64)
-        .find(|(_, e)| e.end >= end)
-        .map(|(k, _)| *k);
-    let Some(key) = key else {
-        drop(map);
-        return loose(address, end, len <= 1, any);
-    };
-    let entry = map.get_mut(&key)?;
-    if entry.shadow.is_none() {
-        let len = entry.end - key.0;
-        // Rounded up so that views ending in the buffer's last 256 bytes fit.
-        // Shaders write some buffers (unordered access), so not upload memory.
-        let size = len.next_multiple_of(1 << 16);
-        // In place, if asked for and the memory can be opened
-        // (`crate::inplace::place_for`): the buffer is the title's own
-        // memory. Not the big ones `cards` puts in the card's memory: those
-        // are read too often to stay in the PC's.
-        let big = cards() && (size >= card_limits().0 || card_all());
-        // Renderer port 1 (`crate::port`, `VICTORY_PORT_CONSTANTS=1`): the
-        // title's 32-bit graphics heap in place, big or not.
-        if let Some(placed) = crate::port::place_for(key.0, len, false) {
-            entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, len, false)));
-            return entry.shadow.clone();
-        }
-        if !big && let Some(placed) = crate::inplace::place_for(key.0, len, false) {
-            entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, len, false)));
-            return entry.shadow.clone();
-        }
-        let (buffer, data) = host()?.shared_buffer(size)?;
-        crate::host::name(&buffer, || format!("title buffer {:#x}+{len:#x}", key.0));
-        // A big one, with `cards`: shaders get a buffer in the card's own
-        // memory, and the one just made is the CPU's side.
-        let (buffer, card) = match card_for(size) {
-            Some(on_card) => {
-                crate::host::name(&on_card, || format!("title buffer {:#x}+{len:#x} on the card", key.0));
-                tracing::info!(
-                    start = format_args!("{:#x}", key.0),
-                    len,
-                    "a buffer's host copy is in the card's memory"
-                );
-                let card = Card {
-                    staging: buffer,
-                    before: Mutex::default(),
-                    dirty: Mutex::default(),
-                    sent: Mutex::default(),
-                touched: Default::default(),
-                    size,
-                };
-                (on_card, Some(card))
+    // Publishing the first copy does not invalidate cached lookups:
+    // registration already did, and an entry without a copy is never cached.
+    loop {
+        let (key, building) = {
+            let mut map = BUFFERS.write().unwrap_or_else(|e| e.into_inner());
+            let Some((&key, entry)) = covering(&map, address, end) else {
+                drop(map);
+                return loose(address, end, len <= 1, any);
+            };
+            if let Some(shadow) = &entry.shadow {
+                return Some(shadow.clone());
             }
-            None => (buffer, None),
+            let entry = map.get_mut(&key)?;
+            (key, entry.building.get_or_insert_with(Default::default).clone())
         };
-        // SAFETY: a live buffer.
-        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-        if len >= 16 << 20 {
-            tracing::info!(
-                start = format_args!("{:#x}", key.0),
-                len,
-                "large buffer copied to the host"
-            );
-        } else {
-            tracing::debug!(
-                start = format_args!("{:#x}", key.0),
-                len,
-                "buffer copied to the host"
-            );
+        let _build = building.lock().unwrap_or_else(|e| e.into_inner());
+        let original = |entry: &Entry| entry.building.as_ref().is_some_and(|b| Arc::ptr_eq(b, &building));
+        let bytes = {
+            let map = buffers_read();
+            let Some((&selected, entry)) = covering(&map, address, end) else {
+                continue;
+            };
+            if selected != key {
+                continue;
+            }
+            if let Some(shadow) = &entry.shadow {
+                return Some(shadow.clone());
+            }
+            if !original(entry) {
+                continue;
+            }
+            entry.end - key.0
+        };
+        // Rounded up so that views ending in the buffer's last 256 bytes fit.
+        let size = bytes.next_multiple_of(1 << 16);
+        let big = cards() && (size >= card_limits().0 || card_all());
+        let port = crate::port::wanted(key.0, bytes);
+        let inplace = !big && crate::inplace::level() >= 2;
+        if port || inplace {
+            // A remap must not miss a new placed copy: keep the registry
+            // locked through placement and publication, as before.
+            let mut map = BUFFERS.write().unwrap_or_else(|e| e.into_inner());
+            if covering(&map, address, end).map(|(&k, _)| k) != Some(key) {
+                continue;
+            }
+            let Some(entry) = map.get_mut(&key).filter(|entry| original(entry)) else {
+                continue;
+            };
+            let placed = crate::port::place_for(key.0, bytes, false)
+                .or_else(|| if inplace { crate::inplace::place_for(key.0, bytes, false) } else { None });
+            if let Some(placed) = placed {
+                let shadow = Arc::new(Shadow::placed(placed, key.0, bytes, false));
+                entry.shadow = Some(shadow.clone());
+                entry.building = None;
+                return Some(shadow);
+            }
         }
-        let mut shadow = Shadow::new(buffer, data, gpu, key.0, len);
-        shadow.card = card;
-        let shadow = Arc::new(shadow);
-        if shadow.card.is_some() {
-            CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&shadow));
+
+        // The allocation and its GPU mapping fence can block. Neither
+        // should hold up lookup or construction of other registered copies.
+        let shadow = make_registered(key.0, bytes, size);
+        let mut map = BUFFERS.write().unwrap_or_else(|e| e.into_inner());
+        let selected = covering(&map, address, end).map(|(&k, _)| k);
+        let Some(entry) = map.get_mut(&key).filter(|entry| original(entry)) else {
+            continue;
+        };
+        if let Some(s) = &shadow
+            && s.card.is_some()
+        {
+            CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(s));
         }
-        entry.shadow = Some(shadow);
+        entry.shadow = shadow.clone();
+        entry.building = None;
+        if selected == Some(key) {
+            return shadow;
+        }
     }
-    entry.shadow.clone()
+}
+
+fn make_registered(start: u64, len: u64, size: u64) -> Option<Arc<Shadow>> {
+    let (buffer, data) = host()?.shared_buffer(size)?;
+    crate::host::name(&buffer, || format!("title buffer {start:#x}+{len:#x}"));
+    // Shaders can write these buffers. For large copies with a card side,
+    // the buffer just made is the CPU's side.
+    let (buffer, card) = match card_for(size) {
+        Some(on_card) => {
+            crate::host::name(&on_card, || format!("title buffer {start:#x}+{len:#x} on the card"));
+            tracing::info!(start = format_args!("{start:#x}"), len, "a buffer's host copy is in the card's memory");
+            let card = Card {
+                staging: buffer,
+                before: Mutex::default(),
+                dirty: Mutex::default(),
+                sent: Mutex::default(),
+                touched: Default::default(),
+                size,
+            };
+            (on_card, Some(card))
+        }
+        None => (buffer, None),
+    };
+    // SAFETY: a live buffer.
+    let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+    if len >= 16 << 20 {
+        tracing::info!(start = format_args!("{start:#x}"), len, "large buffer copied to the host");
+    } else {
+        tracing::debug!(start = format_args!("{start:#x}"), len, "buffer copied to the host");
+    }
+    let mut shadow = Shadow::new(buffer, data, gpu, start, len);
+    shadow.card = card;
+    Some(Arc::new(shadow))
 }
 
 /// Titles also use memory outside any buffer object as GPU memory (
@@ -5644,6 +5748,11 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
 /// Copies of title memory outside buffers, by (start, length).
 static LOOSE: std::sync::RwLock<BTreeMap<(u64, u64), Arc<Shadow>>> = std::sync::RwLock::new(BTreeMap::new());
 
+// Window selection (including tails and fine-grid aliases) only looks at
+// windows starting in the ask's cell. Serialize first use within a cell,
+// not across the whole cache. Stripes avoid allocating locks on misses.
+static LOOSE_BUILD: [Mutex<()>; 64] = [const { Mutex::new(()) }; 64];
+
 fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Shadow>> {
     let (cell, _) = window_of(address, end, WINDOW);
     let named = window_of(address, end, if unsized_ask { WINDOW } else { window() });
@@ -5664,51 +5773,70 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
             shadow.unsized_asks.fetch_add(1, Ordering::Relaxed);
         }
     };
+    let tail = unsized_ask && tails();
+    let choose = any && !unsized_ask && fine();
+    let key = |map: &BTreeMap<(u64, u64), Arc<Shadow>>| {
+        if tail {
+            let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
+            longest_tail(there, address, end).unwrap_or_else(|| tail_of(address, end))
+        } else if choose {
+            let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
+            holder(there, address, end).unwrap_or(named)
+        } else {
+            named
+        }
+    };
+    let get = |map: &BTreeMap<(u64, u64), Arc<Shadow>>, key| {
+        let shadow = map.get(&key)?;
+        note(shadow);
+        Some(shadow.clone())
+    };
     // The window is there already (nearly always): readers share the lock.
-    if !(unsized_ask && tails()) && !(any && fine() && !unsized_ask) {
+    {
         let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
-        if let Some(shadow) = map.get(&named) {
-            note(shadow);
-            return Some(shadow.clone());
+        if let Some(shadow) = get(&map, key(&map)) {
+            return Some(shadow);
         }
     }
-    let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
-    let (start, len) = if unsized_ask && tails() {
-        let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
-        longest_tail(there, address, end).unwrap_or_else(|| tail_of(address, end))
-    } else if any && fine() && !unsized_ask {
-        // The windows that begin in the ask's cell at or below the ask (one
-        // that begins in a cell below and reaches this far is passed over:
-        // the ask then makes its own).
-        let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
-        holder(there, address, end).unwrap_or(named)
-    } else {
-        named
+    let cell_number = cell / WINDOW;
+    let stripe = (cell_number ^ (cell_number >> 6)) as usize % LOOSE_BUILD.len();
+    let _build = LOOSE_BUILD[stripe].lock().unwrap_or_else(|e| e.into_inner());
+    let (start, len) = {
+        let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+        let key = key(&map);
+        if let Some(shadow) = get(&map, key) {
+            return Some(shadow);
+        }
+        key
     };
-    if let Some(shadow) = map.get(&(start, len)) {
-        note(shadow);
-        return Some(shadow.clone());
-    }
-    // In place, if asked for and the window's memory can be opened: the
-    // window is the title's own memory, with nothing to copy.
-    if let Some(placed) = crate::port::place_for(start, len, true).or_else(|| crate::inplace::place_for(start, len, true)) {
-        let shadow = Arc::new(Shadow::placed(placed, start, len, true));
-        note(&shadow);
-        map.insert((start, len), shadow.clone());
-        return Some(shadow);
-    }
-    // One buffer in the card's memory, filled by the CPU through the bus.
-    if let Some((buffer, data)) = window_mapped_for(len) {
-        crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x} mapped on the card"));
-        // SAFETY: a live buffer.
-        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-        let mut shadow = Shadow::new(buffer, data, gpu, start, len);
-        shadow.window = true;
-        shadow.mapped = true;
-        let shadow = Arc::new(shadow);
-        note(&shadow);
-        map.insert((start, len), shadow.clone());
-        return Some(shadow);
+    // Keep remap and placement synchronized; optional local-memory
+    // windows still check the budget and allocate in one critical section.
+    let exclusive = crate::port::wanted(start, len)
+        || crate::inplace::level() >= 1
+        || window_mapped_most() > 0
+        || window_card_most() > 0
+        || windows_own();
+    let mut locked = exclusive.then(|| LOOSE.write().unwrap_or_else(|e| e.into_inner()));
+    if let Some(map) = &mut locked {
+        if let Some(placed) = crate::port::place_for(start, len, true).or_else(|| crate::inplace::place_for(start, len, true)) {
+            let shadow = Arc::new(Shadow::placed(placed, start, len, true));
+            note(&shadow);
+            map.insert((start, len), shadow.clone());
+            return Some(shadow);
+        }
+        // One buffer in the card's memory, filled by the CPU through the bus.
+        if let Some((buffer, data)) = window_mapped_for(len) {
+            crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x} mapped on the card"));
+            // SAFETY: a live buffer.
+            let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+            let mut shadow = Shadow::new(buffer, data, gpu, start, len);
+            shadow.window = true;
+            shadow.mapped = true;
+            let shadow = Arc::new(shadow);
+            note(&shadow);
+            map.insert((start, len), shadow.clone());
+            return Some(shadow);
+        }
     }
     let (buffer, data) = host()?.shared_buffer(len)?;
     crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}"));
@@ -5740,6 +5868,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     shadow.window = true;
     shadow.card = card;
     let shadow = Arc::new(shadow);
+    let mut map = locked.unwrap_or_else(|| LOOSE.write().unwrap_or_else(|e| e.into_inner()));
     if shadow.card.is_some() {
         CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&shadow));
     }
@@ -5831,11 +5960,79 @@ pub(crate) fn exact_line(frames: f64) {
 }
 
 #[cfg(test)]
+mod registered_tests {
+    use super::*;
+
+    #[test]
+    fn concurrent_first_reads_share_a_copy_but_resource_reuse_does_not() {
+        if host().is_none() {
+            eprintln!("no D3D12 device; registered copy test skipped");
+            return;
+        }
+        const START: u64 = 0x62_4120_0000;
+        const BYTES: u64 = 1 << 16;
+        const RESOURCE: usize = 1;
+        register(RESOURCE, START, BYTES);
+        let together = std::sync::Barrier::new(4);
+        let copies = std::thread::scope(|scope| {
+            let readers = std::array::from_fn::<_, 4, _>(|i| {
+                let together = &together;
+                scope.spawn(move || {
+                    together.wait();
+                    find(START + i as u64 * 256, 256).unwrap()
+                })
+            });
+            readers.map(|reader| reader.join().unwrap())
+        });
+        assert!(copies.iter().all(|copy| Arc::ptr_eq(copy, &copies[0])));
+        let old = find(START, 256).unwrap();
+        assert!(Arc::ptr_eq(&old, &copies[0]));
+        unregister(RESOURCE, START);
+        register(RESOURCE, START, BYTES);
+        let new = find(START, 256).unwrap();
+        unregister(RESOURCE, START);
+        assert_ne!(old.gpu(START), new.gpu(START));
+    }
+}
+
+#[cfg(test)]
 mod window_tests {
     use super::{
         WINDOW, cover, default_card_limits_mb, grid, holder, longest_tail, resolve_card_limits,
         tail_of, window_of, window_victims,
     };
+
+    #[test]
+    fn overlapping_first_reads_share_the_cross_cell_copy() {
+        use super::{LOOSE, host, loose, window};
+        use std::sync::{Arc, Barrier};
+
+        if host().is_none() {
+            eprintln!("no D3D12 device; window copy test skipped");
+            return;
+        }
+        const CELL: u64 = 0x65_5c00_0000;
+        let edge = CELL + WINDOW;
+        let together = Barrier::new(4);
+        let copies = std::thread::scope(|scope| {
+            let readers = std::array::from_fn::<_, 4, _>(|i| {
+                let together = &together;
+                scope.spawn(move || {
+                    together.wait();
+                    loose(edge - 128, edge + 128 + i as u64 * 32, false, false).unwrap()
+                })
+            });
+            readers.map(|reader| reader.join().unwrap())
+        });
+        let adjacent = loose(edge + 64, edge + 128, false, false).unwrap();
+        let mut map = LOOSE.write().unwrap();
+        map.remove(&window_of(edge - 128, edge + 128, window()));
+        map.remove(&window_of(edge + 64, edge + 128, window()));
+        drop(map);
+        assert!(copies.iter().all(|copy| Arc::ptr_eq(copy, &copies[0])));
+        assert!(copies[0].left(edge) >= 224);
+        assert_ne!(copies[0].gpu(edge + 64), adjacent.gpu(edge + 64));
+    }
 
     #[test]
     fn window_budget_evicts_oldest_only_until_it_fits() {

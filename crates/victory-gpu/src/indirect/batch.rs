@@ -47,19 +47,28 @@ groupshared uint costs[64];
 groupshared uint fits[64];
 groupshared uint largest_asked;
 groupshared uint all_asked;
-uint load(uint source, uint at) {
-    if (source == 0) return src0.Load(at);
-    if (source == 1) return src1.Load(at);
-    if (source == 2) return src2.Load(at);
-    return src3.Load(at);
+// Select the source once per job. Dispatch and mesh arguments are only
+// three words; a vector load must not reach past the end of that record.
+uint4 load_record(ByteAddressBuffer src, uint at, uint words, out uint tail) {
+    tail = 0;
+    [branch]
+    if (words == 3) return uint4(src.Load3(at), 0);
+    [branch]
+    if (words == 5) tail = src.Load(at + 16);
+    return src.Load4(at);
 }
 [RootSignature(RS)]
 [numthreads(64, 1, 1)]
-void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
+void main(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint gi : SV_GroupIndex) {
     uint count = jobs.Load(0);
+    uint first = group.x * 64;
+    // Uniform for the entire group. It neither charges the budget nor
+    // touches scratch when the CPU didn't add any jobs for it.
+    if (first >= count) return;
     bool active = id.x < count;
     uint4 job = uint4(0, 0, 0, 0);
-    uint record[5] = {0, 0, 0, 0, 0};
+    uint4 record = uint4(0, 0, 0, 0);
+    uint tail = 0;
     uint cost = 0;
     uint asked = 0;
     uint kind = 0;
@@ -73,8 +82,11 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         job = jobs.Load4(16 + id.x * 16);
         kind = (job.x >> 4) & 15;
         words = min((job.x >> 8) & 15, 5);
-        for (uint w = 0; w < words; w++) {
-            record[w] = load(job.x & 3, job.y + w * 4);
+        switch (job.x & 3) {
+            case 0: record = load_record(src0, job.y, words, tail); break;
+            case 1: record = load_record(src1, job.y, words, tail); break;
+            case 2: record = load_record(src2, job.y, words, tail); break;
+            default: record = load_record(src3, job.y, words, tail); break;
         }
         if (kind <= 1) {
             if (record[0] >= 1u << 23) {
@@ -113,9 +125,8 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         InterlockedMax(largest_asked, asked, was);
         InterlockedAdd(all_asked, min(asked, 1u << 24), was);
     }
-    uint first = id.x - gi;
-    uint n = count > first ? min(64u, count - first) : 0u;
-    if (gi == 0 && n > 0) {
+    uint n = min(64u, count - first);
+    if (gi == 0) {
         uint before;
         budget.InterlockedOr(0, 0, before);
         [allow_uav_condition]
@@ -158,7 +169,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         }
     }
     GroupMemoryBarrierWithGroupSync();
-    if (gi == 0 && n > 0 && all_asked > 0) {
+    if (gi == 0 && all_asked > 0) {
         uint was;
         budget.InterlockedMax(4, largest_asked, was);
         budget.InterlockedAdd(8, all_asked, was);
@@ -173,8 +184,13 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             record[2] = 0;
         }
     }
-    for (uint s = 0; s < words; s++) {
-        dst_args.Store(job.z + s * 4, record[s]);
+    [branch]
+    if (words == 3) {
+        dst_args.Store3(job.z, record.xyz);
+    } else {
+        dst_args.Store4(job.z, record);
+        [branch]
+        if (words == 5) dst_args.Store(job.z + 16, tail);
     }
 }
 "#;

@@ -715,9 +715,10 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         host.reset();
         state.reset(pipeline);
     });
+    #[cfg(feature = "diagnostics")]
     crate::pipeline::bound(pipeline);
     #[cfg(not(windows))]
-    let _ = this;
+    let _ = (this, pipeline);
     S_OK
 }
 
@@ -1568,11 +1569,12 @@ static ALLOCATOR_FUNCTIONS: Table<24> = {
 };
 
 extern "system" fn set_pipeline(this: This, pipeline: This) {
+    #[cfg(feature = "diagnostics")]
     crate::pipeline::bound(pipeline);
     #[cfg(windows)]
     with_state(this, |_, state| state.set_pipeline(pipeline));
     #[cfg(not(windows))]
-    let _ = this;
+    let _ = (this, pipeline);
 }
 
 /// Pipeline syncs: waits for earlier work and cache flushes, at the top or

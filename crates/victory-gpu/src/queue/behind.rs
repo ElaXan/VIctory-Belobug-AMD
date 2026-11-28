@@ -55,6 +55,8 @@ use super::This;
 pub(super) trait Work: Send {
     /// What has to be met before it goes.
     type Ask;
+    /// Scratch kept while a single head entry takes work along.
+    type Join: Default;
     fn ask(&self) -> Option<Self::Ask>;
     fn met(ask: &Self::Ask) -> bool;
     /// Whether it is a present: everything before it goes first, met or not.
@@ -76,7 +78,7 @@ pub(super) trait Work: Send {
     fn settle(_: &Self::Ask) {}
     /// Takes `next`, what its queue was given behind it, along to be done with
     /// it; or gives it back. Whether it is a submission that was taken.
-    fn take_along(&mut self, next: Self) -> Result<bool, Self>
+    fn take_along(&mut self, next: Self, _join: &mut Self::Join) -> Result<bool, Self>
     where
         Self: Sized,
     {
@@ -383,6 +385,7 @@ impl<W: Work> Lane<W> {
         }
         // What follows it in its queue, if that can go with it. (Nobody else
         // takes anything out, and what comes in goes to the end.)
+        let mut join = W::Join::default();
         while runs > 0 && !forced {
             let next = {
                 let mut state = self.lock();
@@ -405,7 +408,7 @@ impl<W: Work> Lane<W> {
             }
             let Entry { number, queue, what, mark: theirs } = next;
             let waits = what.ask().is_some() && what.raises();
-            match entry.what.take_along(what) {
+            match entry.what.take_along(what, &mut join) {
                 Ok(run) => {
                     runs += usize::from(run);
                     mark = mark.max(theirs);
@@ -476,6 +479,7 @@ enum Ask {
 
 impl Work for Job {
     type Ask = Ask;
+    type Join = crate::host::JoinWrites;
 
     fn ask(&self) -> Option<Ask> {
         match self {
@@ -551,7 +555,7 @@ impl Work for Job {
         matches!(self, Job::Run(..) | Job::Joined(..) | Job::Lists(..))
     }
 
-    fn take_along(&mut self, next: Job) -> Result<bool, Job> {
+    fn take_along(&mut self, next: Job, join: &mut Self::Join) -> Result<bool, Job> {
         let (most, most_lists) = crate::host::joins();
         if most < 2 {
             return Err(next);
@@ -579,8 +583,11 @@ impl Work for Job {
             }
             Job::Signal(..) => {}
             Job::Run(_, more, order) => {
+                if count >= most || lists.1.len() + order.len() > most_lists {
+                    return Err(next);
+                }
                 let runs: Vec<&crate::host::HostList> = order.iter().map(|&i| more[i].host()).collect();
-                if count >= most || lists.1.len() + runs.len() > most_lists || !crate::host::joinable(hosts(), &runs) {
+                if !join.allows(hosts(), &runs) {
                     return Err(next);
                 }
             }
@@ -970,6 +977,7 @@ mod tests {
 
     impl Work for T {
         type Ask = (usize, u64);
+        type Join = ();
         fn ask(&self) -> Option<(usize, u64)> {
             match self {
                 &T::Wait(fence, value) => Some((fence, value)),
@@ -985,7 +993,7 @@ mod tests {
         fn runs(&self) -> bool {
             matches!(self, T::Run(..) | T::Slow(..) | T::Group(..))
         }
-        fn take_along(&mut self, next: T) -> Result<bool, T> {
+        fn take_along(&mut self, next: T, _: &mut Self::Join) -> Result<bool, T> {
             let T::Group(names, _, signals) = self else {
                 return Err(next);
             };

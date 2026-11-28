@@ -353,20 +353,26 @@ struct Batch {
     wrote: bool,
 }
 
-/// The host copies arguments were read from last: what a batch opens with,
-/// as the executions after the first may read theirs from another one.
-static ARGUMENT_COPIES: std::sync::Mutex<Vec<std::sync::Weak<crate::shadow::Shadow>>> = std::sync::Mutex::new(Vec::new());
+const ARGUMENT_SOURCES: usize = crate::indirect::batch::SOURCES;
 
-/// [`ARGUMENT_COPIES`] that live, and `first` put in front of them.
-fn argument_copies(first: &std::sync::Arc<crate::shadow::Shadow>) -> Vec<(u64, ID3D12Resource)> {
+/// Recent source copies let a batch read more than the buffer it opens with.
+static ARGUMENT_COPIES: std::sync::Mutex<[std::sync::Weak<crate::shadow::Shadow>; ARGUMENT_SOURCES]> =
+    std::sync::Mutex::new([const { std::sync::Weak::new() }; ARGUMENT_SOURCES]);
+
+/// The most recent live copies other than `first`. Keep these alive only
+/// until the new batch has bound them.
+fn argument_copies(first: &std::sync::Arc<crate::shadow::Shadow>) -> [Option<std::sync::Arc<crate::shadow::Shadow>>; ARGUMENT_SOURCES - 1] {
     let mut copies = ARGUMENT_COPIES.lock().unwrap_or_else(|e| e.into_inner());
-    let live: Vec<_> = copies.iter().filter_map(std::sync::Weak::upgrade).filter(|s| s.id() != first.id()).collect();
-    *copies = std::iter::once(first)
-        .chain(&live)
-        .take(crate::indirect::batch::SOURCES)
-        .map(std::sync::Arc::downgrade)
-        .collect();
-    live.iter().map(|s| (s.id(), s.buffer.clone())).collect()
+    let mut recent = [const { None }; ARGUMENT_SOURCES - 1];
+    let others = copies.iter().filter_map(std::sync::Weak::upgrade).filter(|copy| copy.id() != first.id());
+    for (slot, copy) in recent.iter_mut().zip(others) {
+        *slot = Some(copy);
+    }
+    copies[0] = std::sync::Arc::downgrade(first);
+    for (slot, copy) in copies[1..].iter_mut().zip(&recent) {
+        *slot = copy.as_ref().map_or_else(std::sync::Weak::new, std::sync::Arc::downgrade);
+    }
+    recent
 }
 
 /// What one title list has set, and what its host list was last given.
@@ -4111,7 +4117,9 @@ impl State {
             return Some((b.scratch.clone(), at));
         }
         self.batch = None;
-        let (mut table, scratch) = crate::indirect::open_batch(list, (id, &args.buffer), &argument_copies(args))?;
+        let recent = argument_copies(args);
+        let (mut table, scratch) =
+            crate::indirect::open_batch(list, (id, &args.buffer), recent.iter().flatten().map(|copy| (copy.id(), &copy.buffer)))?;
         self.host_pipeline = 0;
         self.host_roots[1] = 0;
         let at = table.place(id, offset, kind)?;

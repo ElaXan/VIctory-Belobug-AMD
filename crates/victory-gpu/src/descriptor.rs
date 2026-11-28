@@ -401,15 +401,20 @@ pub(crate) fn sync_heaps() {
         // since: a shader may pick them by index.
         let before = host.copied_before(frame);
         let of_tables = std::sync::atomic::AtomicU64::new(0);
+        let defer_tables = host.copied_waits();
         let (pages_a_job, records_a_job) = sync_jobs();
         let phase = crate::timeline::span("the heaps' records: those that waited");
         crate::land::each_view(true, before.len().div_ceil(records_a_job), &|n| {
+            let mut tabled_here = 0;
             for &index in before.chunks(records_a_job).nth(n).unwrap_or_default() {
                 if host.copied_tabled(index, frame) {
-                    of_tables.fetch_add(1, Relaxed);
+                    tabled_here += 1;
                 } else {
                     host.mirror(index, start + u64::from(index) * step, false);
                 }
+            }
+            if tabled_here != 0 {
+                of_tables.fetch_add(tabled_here, Relaxed);
             }
         });
         phase.end();
@@ -422,16 +427,14 @@ pub(crate) fn sync_heaps() {
         // Ranges of the heap to look at, and whether a range is one the
         // fallback of renderer port #2 looks at whole.
         let mut parts: Vec<(usize, usize, bool)> = Vec::new();
+        let mut runs = Vec::new();
         let port = crate::port_descriptors::adopted(start);
         if port {
             // Renderer port #2: the slots the title's patched stores and our
             // calls marked, in place of the changed pages; and a few of the
             // pages the watch says were written, looked at whole.
             let phase = crate::timeline::span("the heaps' records: the marks taken (renderer port 2)");
-            for (first, n) in crate::port_descriptors::take(start).unwrap_or_default() {
-                let from = start as usize + first as usize * step as usize;
-                parts.push((from, from + n as usize * step as usize, false));
-            }
+            runs = crate::port_descriptors::take(start).unwrap_or_default();
             phase.end();
             if crate::port_descriptors::ask_due(frame) {
                 let began = std::time::Instant::now();
@@ -441,9 +444,8 @@ pub(crate) fn sync_heaps() {
                 spent[0] += since(began);
                 crate::port_descriptors::asked(&taken);
             }
-            for page in crate::port_descriptors::to_check(frame) {
-                parts.push((page.max(start as usize), (page + crate::watch::PAGE).min(end as usize), true));
-            }
+            let mut pages = crate::port_descriptors::to_check(frame);
+            port_parts(start as usize, end as usize, step as usize, mirrored_count, &runs, &mut pages, &mut parts);
         } else {
             let began = std::time::Instant::now();
             let phase = crate::timeline::span("the heaps' records: asking");
@@ -469,16 +471,20 @@ pub(crate) fn sync_heaps() {
         let in_place = sync_in_place() && step == 32 && crate::safecopy::on();
         let found: Vec<std::sync::Mutex<SyncPart>> = parts.chunks(pages_a_job).map(|_| Default::default()).collect();
         let phase = crate::timeline::span("the heaps' records: pages read and compared");
+        thread_local! {
+            // Keep the read and comparison storage on the worker that
+            // uses it; only the slot lists cross back to the sync thread.
+            static SCRATCH: std::cell::Cell<SyncScratch> = const { std::cell::Cell::new(SyncScratch {
+                page_bytes: Vec::new(), changed: Vec::new(), bits: Vec::new(),
+            }) };
+        }
         crate::land::each_view(true, found.len(), &|n| {
             let mut out = SyncPart::default();
-            let mut page_bytes: Vec<u8> = Vec::new();
-            let mut changed: Vec<u32> = Vec::new();
-            let mut bits: Vec<u64> = Vec::new();
+            let SyncScratch { mut page_bytes, mut changed, mut bits } = SCRATCH.take();
             for &(from, to, check) in parts.chunks(pages_a_job).nth(n).unwrap_or_default() {
                 let checking = check.then(std::time::Instant::now);
                 let slots = changed_slots(from, to, start as usize, step, mirrored_count);
-                // A record that straddles the range's ends is left
-                // to the range that holds its first byte.
+                // Only records wholly inside this part are copied.
                 let first = ((from - start as usize) as u64).div_ceil(step).max(slots.start);
                 let lead = (start + first * step) as usize;
                 let records: &[u8] = if in_place {
@@ -533,6 +539,11 @@ pub(crate) fn sync_heaps() {
                     records
                 };
                 let at = std::time::Instant::now();
+                let mut marked = if check {
+                    &runs[runs.partition_point(|&(s, n)| u64::from(s) + u64::from(n) <= first)..]
+                } else {
+                    &[]
+                };
                 for &index in &changed {
                     let at = (u64::from(index) - first) as usize * step as usize;
                     let word = |n: usize| {
@@ -541,14 +552,23 @@ pub(crate) fn sync_heaps() {
                             .and_then(|b| b.try_into().ok())
                             .map_or(0, u32::from_le_bytes)
                     };
+                    let tagged = word(0) == VIEW_TAG;
+                    let view = !samplers && tagged;
+                    let tabled = view && host.copied_tabled(index, frame);
                     if check {
-                        // Renderer port #2's fallback: what no mark told of.
-                        crate::port_descriptors::missed(index, start + u64::from(index) * step, !samplers && word(0) == VIEW_TAG, host.copied_tabled(index, frame));
+                        // Changed slots are in ascending order. Don't
+                        // count records already reported by the marks.
+                        while marked.first().is_some_and(|&(s, n)| s + n <= index) {
+                            marked = &marked[1..];
+                        }
+                        if marked.first().is_none_or(|&(s, _)| index < s) {
+                            crate::port_descriptors::missed(index, start + u64::from(index) * step, view, tabled);
+                        }
                     }
-                    if !samplers && word(0) == VIEW_TAG {
+                    if view {
                         // A draw's own table: the draw makes what it
                         // reads of it (`draw.rs` `tables`).
-                        if host.copied_tabled(index, frame) {
+                        if tabled {
                             out.tabled += 1;
                             continue;
                         }
@@ -556,7 +576,7 @@ pub(crate) fn sync_heaps() {
                         // slot from this anyway, they wait for a draw
                         // or a pass: noted some frames on, unless a
                         // draw's table turns out to hold them.
-                        if matches!(word(2) >> KIND_SHIFT, CONSTANT | PLACED) && host.copied_waits() {
+                        if defer_tables && matches!(word(2) >> KIND_SHIFT, CONSTANT | PLACED) {
                             out.wait.push(index);
                             continue;
                         }
@@ -564,14 +584,14 @@ pub(crate) fn sync_heaps() {
                     // No view, in a slot that shows none: nothing to make or
                     // unmake (32,000 of 41,000 a frame on the water, run
                     // b2-water).
-                    if word(0) != VIEW_TAG && host.shows_none(index) {
+                    if !tagged && host.shows_none(index) {
                         out.nothing += 1;
                         continue;
                     }
                     out.make.push(index);
                     out.kinds[if samplers {
                         3
-                    } else if word(0) != VIEW_TAG {
+                    } else if !tagged {
                         0
                     } else if word(2) >> KIND_SHIFT == 0 {
                         1
@@ -584,6 +604,7 @@ pub(crate) fn sync_heaps() {
                     crate::port_descriptors::CHECKED[4].fetch_add(since(began), Relaxed);
                 }
             }
+            SCRATCH.set(SyncScratch { page_bytes, changed, bits });
             *found[n].lock().unwrap_or_else(|e| e.into_inner()) = out;
         });
         phase.end();
@@ -638,6 +659,52 @@ pub(crate) fn sync_heaps() {
         count.fetch_add(n, Relaxed);
     }
     SYNC_SHORT.fetch_add(short, Relaxed);
+}
+
+/// Full fallback pages own the records they can read; runs of marks own
+/// everything else. `Copied` requires disjoint slots even across jobs.
+#[cfg(windows)]
+fn port_parts(
+    start: usize,
+    end: usize,
+    step: usize,
+    mirrored: u32,
+    runs: &[(u32, u32)],
+    pages: &mut [usize],
+    parts: &mut Vec<(usize, usize, bool)>,
+) {
+    let limit = end.min(start + mirrored as usize * step);
+    parts.reserve(pages.len() + runs.len());
+    pages.sort_unstable();
+    for &page in pages.iter() {
+        let from = start + page.saturating_sub(start).div_ceil(step) * step;
+        let to = start + (page.saturating_add(crate::watch::PAGE).min(limit).saturating_sub(start) / step) * step;
+        if from < to {
+            parts.push((from, to, true));
+        }
+    }
+    let checks = parts.len();
+    let mut check = 0;
+    for &(first, count) in runs {
+        let mut at = start + first as usize * step;
+        let end = limit.min(at + count as usize * step);
+        while at < end && check < checks {
+            let (from, to, _) = parts[check];
+            if at >= to {
+                check += 1;
+            } else if from >= end {
+                break;
+            } else {
+                if at < from {
+                    parts.push((at, from, false));
+                }
+                at = to;
+            }
+        }
+        if at < end {
+            parts.push((at, end, false));
+        }
+    }
 }
 
 /// Pages [`sync_heaps`] read in place of which a part could not be read
@@ -703,6 +770,14 @@ const SYNC_AT_A_TIME_FINE: usize = 64;
 /// another, a sampler; waited and no draw came.
 #[cfg(windows)]
 static SYNCED_KINDS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
+#[cfg(windows)]
+#[derive(Default)]
+struct SyncScratch {
+    page_bytes: Vec<u8>,
+    changed: Vec<u32>,
+    bits: Vec<u64>,
+}
 
 /// What a thread found on its pages of a heap, for [`sync_heaps`].
 #[cfg(windows)]
@@ -1867,6 +1942,25 @@ mod tests {
             ),
             5..5
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn marked_records_and_fallback_pages_own_each_readable_slot_once() {
+        let page = crate::watch::PAGE;
+        let start = page + 16;
+        let at = |slot: usize| start + slot * 32;
+        let mut pages = [3 * page, page, 2 * page];
+        let mut parts = Vec::new();
+        port_parts(start, at(4110), 32, 4100, &[(2044, 8), (4094, 10)], &mut pages, &mut parts);
+        parts.sort_unstable();
+        assert_eq!(parts, [
+            (at(0), at(2047), true),
+            (at(2047), at(2048), false), // crosses the first page boundary
+            (at(2048), at(4095), true),
+            (at(4095), at(4096), false), // crosses the second page boundary
+            (at(4096), at(4100), true), // only title slots with host counterparts
+        ]);
     }
 
     #[test]

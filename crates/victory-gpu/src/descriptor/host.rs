@@ -769,12 +769,11 @@ impl Spans {
     }
 
     /// The slots whose texture's memory overlaps `[start, end)`.
-    fn slots_in(&self, start: u64, end: u64) -> Vec<u32> {
+    fn slots_in(&self, start: u64, end: u64) -> impl Iterator<Item = u32> + '_ {
         self.overlapping(start, end)
             .map(|(_, span)| span)
             .flat_map(|span| span.1.iter().copied())
-            .filter(|&slot| self.reaches(slot, start))
-            .collect()
+            .filter(move |&slot| self.reaches(slot, start))
     }
 
     /// The slots of the textures that hold bytes of `[start, end)`, for a
@@ -863,8 +862,8 @@ static SPANNED: [std::sync::atomic::AtomicU64; 2] = [
 
 /// Since the start: slots whose view a newer view of other memory there
 /// made stale; ranges of memory noted as mapped, unmapped or written;
-/// ranges dropped because no pass took them; slots made due by such
-/// ranges; and made slots whose memory was found unmapped (made null).
+/// remap batches compacted at the limit; slots made due by such ranges;
+/// and made slots whose memory was found unmapped (made null).
 pub(crate) static STALE: [std::sync::atomic::AtomicU64; 5] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 
@@ -898,20 +897,37 @@ pub(crate) fn remapped(at: usize, len: usize) {
     }
     let mut ranges = REMAPPED.lock().unwrap_or_else(|e| e.into_inner());
     STALE[1].fetch_add(1, Relaxed);
-    // Pages are mapped one after the other.
-    if let Some(last) = ranges.last_mut()
-        && last.1 == start
-    {
-        last.1 = end;
-        return;
+    if record_remap(&mut ranges, (start, end), MOST) {
+        STALE[2].fetch_add(1, Relaxed);
     }
-    if ranges.len() >= MOST {
-        // No pass runs (no shader that picks textures by index is bound):
-        // the slots there are looked at when they are due, as before.
-        STALE[2].fetch_add(ranges.len() as u64, Relaxed);
-        ranges.clear();
+}
+
+/// Keeps unconsumed remaps bounded without forgetting any of their bytes.
+/// Returns whether the batch had to be compacted.
+fn record_remap(ranges: &mut Vec<(u64, u64)>, (start, end): (u64, u64), most: usize) -> bool {
+    // Pages are often remapped or written repeatedly in the same run.
+    if let Some(last) = ranges.last_mut()
+        && start <= last.1 && last.0 <= end
+    {
+        *last = (last.0.min(start), last.1.max(end));
+        return false;
+    }
+    let compact = ranges.len() >= most;
+    if compact {
+        join(ranges);
+        if ranges.len() > most / 2 {
+            // Still too fragmented. Cover pairs of adjacent ranges so the
+            // next burst has space. Gaps can cause extra texture checks,
+            // but neither an old remap nor the new one is lost.
+            let len = ranges.len();
+            for out in 0..len.div_ceil(2) {
+                ranges[out] = (ranges[2 * out].0, ranges[(2 * out + 1).min(len - 1)].1);
+            }
+            ranges.truncate(len.div_ceil(2));
+        }
     }
     ranges.push((start, end));
+    compact
 }
 
 /// Ranges of memory, those that touch made one (DexNom/VIctory 921d8d3b:
@@ -1300,29 +1316,23 @@ pub(crate) fn device_removed() -> Option<String> {
 pub(crate) static PLACED_TEXTURE_SLOTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub(crate) static OBJECT_TEXTURE_SLOTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Bytes per element of a buffer view, as the console's descriptor holds
-/// them for indexed reads (structured: the stride; raw: 1, the index is the
-/// byte; typed: the format's); `None` if `view` is not a buffer view.
-fn view_stride(view: &View) -> Option<u32> {
+/// The stride table's element size (raw views use a byte index) and flags.
+/// Only typed integer formats carry the integer and signed flags.
+fn view_stride_and_kind(view: &View) -> Option<(u32, u32)> {
+    use victory_shader::emit::{VIEW_INTEGER, VIEW_SIGNED};
     let (stride, raw, format) = view_elements(view)?;
     Some(if stride > 0 {
-        stride
+        (stride, 0)
     } else if raw {
-        1
+        (1, 0)
     } else {
-        crate::resource::element(format).map_or(0, |(bytes, _)| bytes as u32)
+        let kind = match format {
+            3 | 7 | 12 | 17 | 25 | 30 | 36 | 42 | 50 | 57 | 62 => VIEW_INTEGER,
+            4 | 8 | 14 | 18 | 32 | 38 | 43 | 52 | 59 | 64 => VIEW_INTEGER | VIEW_SIGNED,
+            _ => 0,
+        };
+        (crate::resource::element(format).map_or(0, |(bytes, _)| bytes as u32), kind)
     })
-}
-
-/// What else the table of strides says of a typed buffer view of an integer
-/// format (`victory_shader::emit::VIEW_INTEGER`); 0 for any other view.
-fn view_kind(view: &View) -> u32 {
-    use victory_shader::emit::{VIEW_INTEGER, VIEW_SIGNED};
-    match view_elements(view) {
-        Some((0, false, 3 | 7 | 12 | 17 | 25 | 30 | 36 | 42 | 50 | 57 | 62)) => VIEW_INTEGER,
-        Some((0, false, 4 | 8 | 14 | 18 | 32 | 38 | 43 | 52 | 59 | 64)) => VIEW_INTEGER | VIEW_SIGNED,
-        _ => 0,
-    }
 }
 
 /// A buffer view's structure stride, whether it is raw, and its format;
@@ -2754,17 +2764,17 @@ impl HostHeap {
                 textures.remove(slot);
             }
         }
-        let stride = view.and_then(view_stride);
-        let kind = view.map_or(0, view_kind);
+        let buffer = view.and_then(view_stride_and_kind);
         if let Some((_, _, data)) = &self.strides
             && index < victory_shader::emit::SLOT_STRIDES_COUNT
         {
             // SAFETY: inside the mapping; shaders read it while we write (a
             // dword, either value is one the slot had).
-            unsafe { (*data as *mut u32).add(index as usize).write_volatile(stride.unwrap_or(0) | kind) };
+            let stride = buffer.map_or(0, |(stride, kind)| stride | kind);
+            unsafe { (*data as *mut u32).add(index as usize).write_volatile(stride) };
             write_view_address(*data, index, view);
         }
-        let was = if stride.is_some() {
+        let was = if buffer.is_some() {
             self.buffers.put(index);
             true
         } else {
@@ -3616,36 +3626,59 @@ fn element_size(desc: &D3D12_SHADER_RESOURCE_VIEW_DESC) -> u64 {
     }
 }
 
+struct BufferRange {
+    base: u64,
+    width: u64,
+    address: u64,
+    len: u64,
+    elements: (u32, bool, u32),
+    dimension: u32,
+}
+
 /// The title memory a buffer shader or unordered access view reads: its
 /// address and length.
 pub(crate) fn buffer_range(view: &View) -> Option<(u64, u64)> {
-    let (base, words): (u64, &[u32; 10]) = match view {
-        View::Shader(r, Some(desc)) => (
-            crate::resource::buffer_bytes(*r as crate::object::This)?.0 as u64,
-            desc,
-        ),
-        View::Placed(false, resource, desc) if resource[0] == 1 => (
-            u64::from(desc[10]) | u64::from(desc[11]) << 32,
-            desc[..10].try_into().ok()?,
-        ),
-        View::Unordered(r, _, Some(desc)) => {
-            let base = crate::resource::buffer_bytes(*r as crate::object::This)?.0 as u64;
-            return unordered_range(base, desc);
-        }
-        View::Placed(true, resource, desc) if resource[0] == 1 => {
-            let base = u64::from(desc[10]) | u64::from(desc[11]) << 32;
-            return unordered_range(base, desc[..10].try_into().ok()?);
-        }
+    let range = describe_buffer_range(view)?;
+    Some((range.address, range.len))
+}
+
+fn describe_buffer_range(view: &View) -> Option<BufferRange> {
+    let (words, unordered): (&[u32; 10], _) = match view {
+        View::Shader(_, Some(words)) => (words, false),
+        View::Unordered(_, _, Some(words)) => (words, true),
+        View::Placed(unordered, resource, words) if resource[0] == 1 => (words.first_chunk()?, *unordered),
         _ => return None,
     };
-    let desc = srv_desc(words);
-    let element = element_size(&desc);
-    // SAFETY: a buffer view's union member.
-    let buffer = unsafe { desc.Anonymous.Buffer };
-    Some((
-        base + buffer.FirstElement * element,
-        u64::from(buffer.NumElements) * element,
-    ))
+    let (base, width) = buffer_extent(view)?;
+    // SAFETY: decode the same buffer union members the slot maker uses.
+    let (format, first, count, stride, raw) = unsafe {
+        if unordered {
+            let desc = uav_desc(words);
+            let b = desc.Anonymous.Buffer;
+            (desc.Format.0 as u32, b.FirstElement, b.NumElements, b.StructureByteStride, b.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0)
+        } else {
+            let desc = srv_desc(words);
+            let b = desc.Anonymous.Buffer;
+            (desc.Format.0 as u32, b.FirstElement, b.NumElements, b.StructureByteStride, b.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0)
+        }
+    };
+    let element = if stride != 0 {
+        u64::from(stride)
+    } else if raw {
+        4
+    } else if unordered {
+        crate::resource::element(format)?.0
+    } else {
+        crate::resource::element(format).map_or(0, |(bytes, _)| bytes)
+    };
+    Some(BufferRange {
+        base,
+        width,
+        address: base + first * element,
+        len: u64::from(count) * element,
+        elements: (stride, raw, format),
+        dimension: words[1],
+    })
 }
 
 /// The address a shader finds in a descriptor of title memory: where a
@@ -3720,39 +3753,17 @@ fn view_extent() -> bool {
 /// buffer object. The slot then showed a copy nothing brought up to date,
 /// and what shaders wrote through it was looked for in the other copy.
 pub(crate) fn buffer_copy(view: &View) -> Option<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> {
-    let (address, len) = buffer_range(view)?;
-    if len == 0 {
+    let BufferRange { base, width, address, len, elements, dimension } = describe_buffer_range(view)?;
+    if len == 0 || dimension != 1 && !matches!(view, View::Placed(..)) {
         return None;
     }
-    if view_extent()
-        && let Some((base, width)) = buffer_extent(view)
-        // (The console is lax: a view may begin past its buffer's end.)
-        && address >= base
-        && address - base < width.max(1)
-        && let Some(shadow) = crate::shadow::find(base, width)
-    {
-        return Some((view_home(shadow, address, len, view_elements(view)?), address, len));
-    }
-    let shadow = crate::shadow::find(address, len)?;
-    Some((view_home(shadow, address, len, view_elements(view)?), address, len))
-}
-
-/// [`buffer_range`] of an unordered access view of memory at `base`.
-fn unordered_range(base: u64, words: &[u32; 10]) -> Option<(u64, u64)> {
-    let desc = uav_desc(words);
-    // SAFETY: a buffer view's union member.
-    let buffer = unsafe { desc.Anonymous.Buffer };
-    let element = if buffer.StructureByteStride > 0 {
-        u64::from(buffer.StructureByteStride)
-    } else if buffer.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0 {
-        4
-    } else {
-        crate::resource::element(desc.Format.0 as u32)?.0
-    };
-    Some((
-        base + buffer.FirstElement * element,
-        u64::from(buffer.NumElements) * element,
-    ))
+    // The console is lax: a view may begin past its buffer's end.
+    let whole = view_extent() && address >= base && address - base < width.max(1);
+    let shadow = whole
+        .then(|| crate::shadow::find(base, width))
+        .flatten()
+        .or_else(|| crate::shadow::find(address, len))?;
+    Some((view_home(shadow, address, len, elements), address, len))
 }
 
 /// The host resource a slot made by [`make`] views, if any.
@@ -3966,12 +3977,11 @@ fn buffer_srv(
                 Flags: D3D12_BUFFER_SRV_FLAG_RAW,
             };
             // SAFETY: a live buffer and a slot of our heap.
-            let start = unsafe {
-                host.device
-                    .CreateShaderResourceView(&shadow.buffer, Some(&desc), twin);
-                shadow.buffer.GetGPUVirtualAddress() + first * 4
-            };
-            if by > 0 && !(staged(false, 1).is_some_and(|s| s.ptr == twin.ptr) && move_raw(twin, start, count.saturating_mul(4), by)) {
+            unsafe { host.device.CreateShaderResourceView(&shadow.buffer, Some(&desc), twin) };
+            if by > 0 && !(staged(false, 1).is_some_and(|s| s.ptr == twin.ptr)
+                // SAFETY: the same live buffer the raw twin views.
+                && move_raw(twin, unsafe { shadow.buffer.GetGPUVirtualAddress() } + first * 4, count.saturating_mul(4), by))
+            {
                 TWINS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 null_buffer_view(twin);
             }
@@ -4017,21 +4027,13 @@ fn buffer_uav(
         (shadow, address) = (home, start);
         own.FirstElement = 0;
     }
-    // SAFETY: a live buffer.
-    let flags = unsafe { shadow.buffer.GetDesc() }.Flags;
-    if flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 == 0 {
+    let (width, writable) = shadow.view_limits();
+    if !writable {
         once!("unordered access to a buffer whose host copy shaders cannot write");
         return None;
     }
     // SAFETY: a buffer view's union member.
     let buffer = unsafe { &mut desc.Anonymous.Buffer };
-    let element = if buffer.StructureByteStride > 0 {
-        u64::from(buffer.StructureByteStride)
-    } else if buffer.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0 {
-        4
-    } else {
-        crate::resource::element(desc.Format.0 as u32).map_or(0, |(bytes, _)| bytes)
-    };
     let offset = shadow.offset(address);
     // A structured view as a raw view of the same bytes (see `raw_window`).
     let window = (desc.Format == DXGI_FORMAT_UNKNOWN)
@@ -4043,11 +4045,11 @@ fn buffer_uav(
         buffer.StructureByteStride = 0;
         buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
     } else {
-        if element == 0 || offset % element != 0 {
-            once!(offset, element, "unordered buffer view not on an element of its host copy");
+        if unit == 0 || offset % unit != 0 {
+            once!(offset, unit, "unordered buffer view not on an element of its host copy");
             return None;
         }
-        buffer.FirstElement += offset / element;
+        buffer.FirstElement += offset / unit;
     }
     buffer.CounterOffsetInBytes = 0;
     let (first, count, stride) = (buffer.FirstElement, buffer.NumElements, buffer.StructureByteStride);
@@ -4057,8 +4059,6 @@ fn buffer_uav(
         // refused by `buffer_view_ok` and left null, runs 15 and 16.)
         desc.Format = DXGI_FORMAT_R32_TYPELESS;
     }
-    // SAFETY: a live buffer.
-    let width = unsafe { shadow.buffer.GetDesc() }.Width;
     if !buffer_view_ok(desc.Format, first, count, stride, raw, width) {
         REFUSED_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         once!(
@@ -4090,12 +4090,11 @@ fn buffer_uav(
                 Flags: D3D12_BUFFER_UAV_FLAG_RAW,
             };
             // SAFETY: a live buffer and a slot of our heap.
-            let start = unsafe {
-                host.device
-                    .CreateUnorderedAccessView(&shadow.buffer, None::<&ID3D12Resource>, Some(&desc), twin);
-                shadow.buffer.GetGPUVirtualAddress() + first * 4
-            };
-            if by > 0 && !(staged(false, 1).is_some_and(|s| s.ptr == twin.ptr) && move_raw(twin, start, count.saturating_mul(4), by)) {
+            unsafe { host.device.CreateUnorderedAccessView(&shadow.buffer, None::<&ID3D12Resource>, Some(&desc), twin) };
+            if by > 0 && !(staged(false, 1).is_some_and(|s| s.ptr == twin.ptr)
+                // SAFETY: the same live buffer the raw twin views.
+                && move_raw(twin, unsafe { shadow.buffer.GetGPUVirtualAddress() } + first * 4, count.saturating_mul(4), by))
+            {
                 TWINS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 null_buffer_view(twin);
             }
@@ -5174,10 +5173,10 @@ mod tests {
         spans.shows(2, 0, 0x50000);
         assert_eq!(spans.slots_holding(0x11000, 0x11800), vec![1, 2]);
         assert_eq!(spans.slots_holding(0x20000, 0x21000), vec![2]);
-        assert_eq!(spans.slots_in(0x20000, 0x21000), vec![2]);
+        assert!(spans.slots_in(0x20000, 0x21000).eq([2]));
         spans.forget(2);
-        assert!(spans.slots_in(0x20000, 0x21000).is_empty());
-        assert_eq!(spans.slots_in(0x0, 0x10001), vec![1]);
+        assert!(spans.slots_in(0x20000, 0x21000).next().is_none());
+        assert!(spans.slots_in(0x0, 0x10001).eq([1]));
     }
 
     /// A texture filled with less than was mapped is looked at again, but
@@ -5278,6 +5277,23 @@ mod tests {
         assert_eq!(ranges.len(), 3);
     }
 
+    #[test]
+    fn overflow_keeps_remaps_under_old_and_new_texture_slots() {
+        let mut spans = Spans::default();
+        let at = 0x7_0000_0000u64;
+        for (index, offset) in [(1, 0), (2, 0x40000), (3, 0x80000)] {
+            let start = at + offset;
+            assert!(spans.note(index, start, start + 0x10000, true).is_empty());
+        }
+        let mut ranges = Vec::new();
+        for offset in [0x40000, 0x20000, 0x60000, 0, 0x80000] {
+            record_remap(&mut ranges, (at + offset, at + offset + 0x10000), 4);
+        }
+        join(&mut ranges);
+        let due = ranges.iter().flat_map(|&(start, end)| spans.slots_in(start, end));
+        assert!(due.eq([1, 2, 3]), "overflow must not leave stale texture slots behind");
+    }
+
     /// A view's title address goes after the strides, at two dwords per
     /// slot; a view that is no buffer's, and none, enter 0.
     #[test]
@@ -5311,13 +5327,42 @@ mod tests {
         use victory_shader::emit::{VIEW_INTEGER, VIEW_SIGNED};
         // Format, dimension (buffer), first element, count, stride, counter, flags.
         let uav = |format, stride, flags| View::Unordered(0, 0, Some([format, 1, 0, 0, 64, stride, 0, 0, flags, 0]));
-        assert_eq!(view_kind(&uav(12, 0, 0)), VIEW_INTEGER, "R16G16B16A16_UINT");
-        assert_eq!(view_kind(&uav(59, 0, 0)), VIEW_INTEGER | VIEW_SIGNED, "R16_SINT");
-        assert_eq!(view_kind(&uav(10, 0, 0)), 0, "R16G16B16A16_FLOAT");
-        assert_eq!(view_kind(&uav(58, 0, 0)), 0, "R16_SNORM");
-        assert_eq!(view_kind(&uav(39, 0, 1)), 0, "raw");
-        assert_eq!(view_kind(&uav(0, 16, 0)), 0, "structured");
-        assert_eq!(view_stride(&uav(12, 0, 0)), Some(8));
+        assert_eq!(view_stride_and_kind(&uav(12, 0, 0)), Some((8, VIEW_INTEGER)), "R16G16B16A16_UINT");
+        assert_eq!(view_stride_and_kind(&uav(59, 0, 0)), Some((2, VIEW_INTEGER | VIEW_SIGNED)), "R16_SINT");
+        assert_eq!(view_stride_and_kind(&uav(10, 0, 0)), Some((8, 0)), "R16G16B16A16_FLOAT");
+        assert_eq!(view_stride_and_kind(&uav(58, 0, 0)), Some((2, 0)), "R16_SNORM");
+        assert_eq!(view_stride_and_kind(&uav(39, 0, 1)), Some((1, 0)), "raw");
+        assert_eq!(view_stride_and_kind(&uav(0, 16, 0)), Some((16, 0)), "structured");
+    }
+
+    #[test]
+    fn placed_buffer_refresh_uses_the_declared_element_range_and_resource_extent() {
+        const BASE: u64 = 0x63_5100_0000;
+        let mut resource = [0; 14];
+        resource[0] = 1;
+        resource[4] = 0x800;
+        for (unordered, format, stride, raw, bytes) in [
+            (false, 0, 12, false, 12),
+            (false, 39, 0, true, 4),
+            (true, 39, 0, true, 4),
+            (true, 12, 0, false, 8),
+        ] {
+            let mut words = [0; 16];
+            words[0] = format;
+            words[1] = 1;
+            let first = if unordered { 2 } else { 4 };
+            words[first] = 5;
+            words[first + 2] = 7;
+            words[first + 3] = stride;
+            words[8] = u32::from(raw);
+            words[10] = BASE as u32;
+            words[11] = (BASE >> 32) as u32;
+            let view = View::Placed(unordered, resource, words);
+            let range = describe_buffer_range(&view).unwrap();
+            assert_eq!((range.base, range.width), (BASE, 0x800));
+            assert_eq!(buffer_range(&view), Some((BASE + 5 * bytes, 7 * bytes)));
+            assert_eq!(range.elements, view_elements(&view).unwrap());
+        }
     }
 
     /// What may stand for a texture that is not there yet: one of its kind in
@@ -5722,7 +5767,7 @@ mod tests {
         // from another slot too: its span reaches over the other two.
         assert!(spans.note(7, a, a + 0x2c000, true).is_empty());
         assert!(spans.note(106_004, b, b + 0x2c000, true).is_empty());
-        let mut all = spans.slots_in(0, u64::MAX);
+        let mut all: Vec<_> = spans.slots_in(0, u64::MAX).collect();
         all.sort_unstable();
         assert_eq!(all, [7, 105_998, 106_004, 108_521]);
         // A draw makes a slot of the second texture: it is one of them.
@@ -5745,7 +5790,7 @@ mod tests {
         assert_eq!(spans.note(4, at + 0x800, at + 0x1800, true), [3]);
         // And the other way: a texture that starts just before one.
         assert_eq!(spans.note(5, at + 0x1800, at + 0x4800, true), [2]);
-        let mut left = spans.slots_in(0, u64::MAX);
+        let mut left: Vec<_> = spans.slots_in(0, u64::MAX).collect();
         left.sort_unstable();
         assert_eq!(left, [4, 5]);
         // Exactly 4 KiB apart: both there.
@@ -5764,12 +5809,12 @@ mod tests {
         assert!(spans.note(1, 0x10000, 0x3c000, true).is_empty());
         assert!(spans.note(2, 0x12000, 0x3e000, true).is_empty());
         assert!(spans.note(1, 0x10000, 0x3c000, true).is_empty());
-        assert_eq!(spans.slots_in(0x10000, 0x10001), [1]);
+        assert!(spans.slots_in(0x10000, 0x10001).eq([1]));
         // Slot 1 now views a texture far away.
         assert!(spans.note(1, 0x90000, 0x91000, true).is_empty());
-        assert_eq!(spans.slots_in(0x10000, 0x10001), [] as [u32; 0]);
-        assert_eq!(spans.slots_in(0x12000, 0x12001), [2]);
-        assert_eq!(spans.slots_in(0x90000, 0x90001), [1]);
+        assert!(spans.slots_in(0x10000, 0x10001).next().is_none());
+        assert!(spans.slots_in(0x12000, 0x12001).eq([2]));
+        assert!(spans.slots_in(0x90000, 0x90001).eq([1]));
         spans.forget(1);
         spans.forget(2);
         assert!(spans.by_start.is_empty() && spans.by_slot.is_empty());
@@ -5787,15 +5832,15 @@ mod tests {
         assert!(spans.note(2, at + 0x2000, at + 0x2e000, true).is_empty());
         assert!(spans.note(3, at + 0x6000, at + 0x32000, true).is_empty());
         // Inside the first one's held levels.
-        assert_eq!(spans.slots_in(at + 0x1000, at + 0x2000), [1]);
+        assert!(spans.slots_in(at + 0x1000, at + 0x2000).eq([1]));
         // Inside the second's: not the first, which ends where it starts.
-        assert_eq!(spans.slots_in(at + 0x3000, at + 0x4000), [2]);
+        assert!(spans.slots_in(at + 0x3000, at + 0x4000).eq([2]));
         // Past the last start: the last one.
-        assert_eq!(spans.slots_in(at + 0x20000, at + 0x21000), [3]);
+        assert!(spans.slots_in(at + 0x20000, at + 0x21000).eq([3]));
         // A range over all of them.
-        assert_eq!(spans.slots_in(at, at + 0x8000), [1, 2, 3]);
+        assert!(spans.slots_in(at, at + 0x8000).eq([1, 2, 3]));
         // Past the end of all: none.
-        assert_eq!(spans.slots_in(at + 0x32000, at + 0x33000), [] as [u32; 0]);
+        assert!(spans.slots_in(at + 0x32000, at + 0x33000).next().is_none());
     }
 
     /// A write names the textures that hold its bytes: the one that
@@ -5809,7 +5854,7 @@ mod tests {
         assert!(spans.note(2, at + 0x2000, at + 0x2e000, true).is_empty());
         assert!(spans.note(3, at + 0x6000, at + 0x32000, true).is_empty());
         // A request that fills the second texture's held levels.
-        assert_eq!(spans.slots_in(at + 0x2000, at + 0x6000), [1, 2]);
+        assert!(spans.slots_in(at + 0x2000, at + 0x6000).eq([1, 2]));
         assert_eq!(spans.slots_holding(at + 0x2000, at + 0x6000), [2]);
         // From inside the first one's held levels on: both.
         assert_eq!(spans.slots_holding(at + 0x1000, at + 0x3000), [1, 2]);
@@ -5863,7 +5908,7 @@ mod tests {
         assert!(spans.note(1, 0x1000, 0x3000, true).is_empty());
         assert!(spans.note(2, 0x2000, 0x4000, true).is_empty());
         assert!(spans.note(3, 0x1000, 0x2000, true).is_empty());
-        assert_eq!(spans.slots_in(0, u64::MAX), [1]);
+        assert!(spans.slots_in(0, u64::MAX).eq([1]));
     }
 
     /// The rule until run 188 (`VICTORY_STALE_TEXTURES=overlap`): a view
@@ -5879,25 +5924,25 @@ mod tests {
         assert!(spans.note(4, 0x8000, 0x9000, true).is_empty());
         // The same slot written with the same span again: nothing changes.
         assert!(spans.note(2, 0x1000, 0x3000, true).is_empty());
-        assert_eq!(spans.slots_in(0x2000, 0x3800), [1, 2, 3]);
-        assert_eq!(spans.slots_in(0x4000, 0x8000), [] as [u32; 0]);
+        assert!(spans.slots_in(0x2000, 0x3800).eq([1, 2, 3]));
+        assert!(spans.slots_in(0x4000, 0x8000).next().is_none());
         // A draw makes a slot whose view overlaps them: left out, nothing stale.
         assert!(spans.note(9, 0x2000, 0x3800, false).is_empty());
-        assert_eq!(spans.slots_in(0x2000, 0x3800), [1, 2, 3]);
+        assert!(spans.slots_in(0x2000, 0x3800).eq([1, 2, 3]));
         // The title writes a texture over the end of the first and all of
         // the second: their three slots are stale.
         let mut stale = spans.note(5, 0x2000, 0x4000, true);
         stale.sort_unstable();
         assert_eq!(stale, [1, 2, 3]);
-        assert_eq!(spans.slots_in(0, u64::MAX), [5, 4]);
+        assert!(spans.slots_in(0, u64::MAX).eq([5, 4]));
         // Another start in the same memory: stale in turn. Another length
         // from the same start too.
         assert_eq!(spans.note(6, 0x2800, 0x3000, true), [5]);
         assert_eq!(spans.note(7, 0x2800, 0x2c00, true), [6]);
         // A slot that moves to another texture leaves its span behind.
         assert!(spans.note(7, 0x8000, 0x9000, true).is_empty());
-        assert_eq!(spans.slots_in(0x2800, 0x2c00), [] as [u32; 0]);
-        assert_eq!(spans.slots_in(0x8000, 0x8001), [4, 7]);
+        assert!(spans.slots_in(0x2800, 0x2c00).next().is_none());
+        assert!(spans.slots_in(0x8000, 0x8001).eq([4, 7]));
         spans.forget(4);
         spans.forget(7);
         assert!(spans.by_start.is_empty() && spans.by_slot.is_empty());

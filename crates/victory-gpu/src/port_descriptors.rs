@@ -300,10 +300,6 @@ pub(crate) fn missed(index: u32, handle: u64, view: bool, tabled: bool) {
         CHECKED[2].fetch_add(1, Relaxed);
         return;
     }
-    if tabled {
-        // A draw read it through a table lately: the draw makes it anyway.
-        CHECKED[5].fetch_add(1, Relaxed);
-    }
     let adopted = ADOPTED.read().unwrap_or_else(|e| e.into_inner());
     let Some(a) = adopted.as_ref() else { return };
     if marked(a, index) {
@@ -311,22 +307,35 @@ pub(crate) fn missed(index: u32, handle: u64, view: bool, tabled: bool) {
         CHECKED[3].fetch_add(1, Relaxed);
         return;
     }
-    let n = CHECKED[1].fetch_add(1, Relaxed);
-    MISSED_ALL.fetch_add(1, Relaxed);
-    let rip = a.writers.get(((handle - a.start) >> 16) as usize).map_or(0, |w| w.load(Relaxed));
-    let (base, size) = (IMAGE[0].load(Relaxed), IMAGE[1].load(Relaxed));
-    let writer = if rip >= base && rip < base + size { format!("title+{:#x}", rip - base) } else if rip != 0 { format!("{rip:#x} (not the title's)") } else { "not known (no fault on its block)".into() };
-    {
-        let mut by = WRITERS.lock().unwrap_or_else(|e| e.into_inner());
-        *by.entry(writer.clone()).or_default() += 1;
+    if tabled {
+        // A draw read it through a table lately: the draw makes it anyway.
+        CHECKED[5].fetch_add(1, Relaxed);
     }
-    if n < 20 || n.is_power_of_two() {
+    CHECKED[1].fetch_add(1, Relaxed);
+    let n = MISSED_ALL.fetch_add(1, Relaxed) + 1;
+    let rip = a.writers.get(((handle - a.start) >> 16) as usize).map_or(0, |w| w.load(Relaxed));
+    drop(adopted);
+    *WRITERS.lock().unwrap_or_else(|e| e.into_inner()).entry(rip).or_default() += 1;
+    // Frame summaries already count every miss. Don't restart the warning
+    // burst after every summary, while the descriptor workers are busy.
+    if n <= 20 || n.is_power_of_two() {
         tracing::warn!(
             slot = index,
             handle = format_args!("{handle:#x}"),
-            %writer,
+            writer = %writer_name(rip),
             "renderer port 2: a view record in the title's heap that no store told of (found by the fallback; made now)"
         );
+    }
+}
+
+fn writer_name(rip: usize) -> String {
+    let (base, size) = (IMAGE[0].load(Relaxed), IMAGE[1].load(Relaxed));
+    if rip == 0 {
+        "not known (no fault on its block)".into()
+    } else if rip.wrapping_sub(base) < size {
+        format!("title+{:#x}", rip - base)
+    } else {
+        format!("{rip:#x} (not the title's)")
     }
 }
 
@@ -420,7 +429,7 @@ pub(crate) static CHECKED: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 /// Since the start: view records the fallback found that no mark told of.
 static MISSED_ALL: AtomicU64 = AtomicU64::new(0);
 /// Since the start: the missed records by the place that last faulted on their block.
-static WRITERS: std::sync::Mutex<std::collections::BTreeMap<String, u64>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+static WRITERS: std::sync::Mutex<std::collections::BTreeMap<usize, u64>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
 /// Since the start: slots taken, of them marked by our calls; pages checked.
 static ALL: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
@@ -440,12 +449,12 @@ pub(crate) fn line(frames: f64) {
         tracing::info!("renderer port 2 (VICTORY_PORT_DESCRIPTORS=1): not working, no store of the title's was patched");
         return;
     }
-    let writers = {
+    let mut writers = {
         let by = WRITERS.lock().unwrap_or_else(|e| e.into_inner());
-        let mut v: Vec<(&String, &u64)> = by.iter().collect();
-        v.sort_by(|a, b| b.1.cmp(a.1));
-        v.iter().take(6).map(|(w, n)| format!("{w} {n}")).collect::<Vec<_>>().join(", ")
+        by.iter().map(|(&rip, &n)| (rip, n)).collect::<Vec<_>>()
     };
+    writers.sort_unstable_by_key(|&(rip, n)| (std::cmp::Reverse(n), rip));
+    let writers = writers.iter().take(6).map(|&(rip, n)| format!("{} {n}", writer_name(rip))).collect::<Vec<_>>().join(", ");
     tracing::info!(
         "renderer port 2 (VICTORY_PORT_DESCRIPTORS=1) per frame: {:.0} slots told (of them {:.0} marked by our calls, the rest by the title's {} patched stores) in {:.1} takings, {:.3} ms taking; \
          of the title's memcpy/memmove calls into the heap {:.0}, {:.0} records they marked; fallback: {:.1} pages looked at whole, {:.2} view records no store told of ({:.2} of them of draws' tables), {:.0} other records changed, {:.1} told and not taken yet, {:.2} ms; \

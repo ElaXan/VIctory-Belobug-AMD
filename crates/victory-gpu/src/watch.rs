@@ -56,7 +56,29 @@ fn parts_on() -> bool {
 
 impl Shard {
     const fn new() -> Shard {
-        Shard { written: BTreeMap::new(), latest: 0, parts: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()) }
+        Shard {
+            written: BTreeMap::new(),
+            latest: 0,
+            latest_by_chunk: [0; CHUNKS_PER_PIECE],
+            parts: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
+        }
+    }
+
+    /// Newest possible write in the relevant 1 MiB chunks. Pieces in this
+    /// shard share the same slots; writes in another piece can only cause a
+    /// precise lookup, not make a dirty range appear clean.
+    fn latest_in(&self, from: usize, to: usize) -> u64 {
+        let (first, last) = (from >> CHUNK_SHIFT, (to - 1) >> CHUNK_SHIFT);
+        let slot = first % CHUNKS_PER_PIECE;
+        if first == last {
+            return self.latest_by_chunk[slot];
+        }
+        // Small runs crossing a chunk boundary need not take the bound
+        // for the whole shard. Larger ranges keep the constant-time bound.
+        if last - first < 8 && slot + last - first < CHUNKS_PER_PIECE {
+            return self.latest_by_chunk[slot..=slot + last - first].iter().copied().max().unwrap_or(0);
+        }
+        self.latest
     }
 
     /// Page `page` was found written by asking `now`: the parts in `parts`
@@ -68,6 +90,8 @@ impl Shard {
     /// noted it first.
     fn note(&mut self, page: usize, parts: u16, now: u64) -> u64 {
         self.latest = self.latest.max(now);
+        let latest = &mut self.latest_by_chunk[(page >> CHUNK_SHIFT) % CHUNKS_PER_PIECE];
+        *latest = (*latest).max(now);
         let written = self.written.entry(page).or_default();
         let before = *written;
         *written = before.max(now);
@@ -100,6 +124,8 @@ impl Shard {
 /// The pages of a part of the journal ([`Notes`]): pieces of
 /// `1 << SHARD_SHIFT` pages (64 MiB), every [`SHARDS`]th piece in one part.
 const SHARD_SHIFT: u32 = 10;
+const CHUNK_SHIFT: u32 = 4;
+const CHUNKS_PER_PIECE: usize = 1 << (SHARD_SHIFT - CHUNK_SHIFT);
 /// The parts: a bit each in a `u64` ([`shards_of`]).
 const SHARDS: usize = 64;
 
@@ -138,6 +164,7 @@ struct Shard {
     /// Highest write number in the shard, read under the same lock as the
     /// page notes. A copy at least this recent needs no tree lookup.
     latest: u64,
+    latest_by_chunk: [u64; CHUNKS_PER_PIECE],
     /// The same for each of a page's sixteen parts ([`KERNEL_PAGE`]), where
     /// the parts are known ([`parts_on`]); a page that is not here was
     /// written whole, as far as anyone knows.
@@ -219,7 +246,7 @@ impl Notes {
                 return false;
             }
             let notes = self.read(shard_of(first));
-            return notes.latest <= epoch || notes.written.get(&first).is_none_or(|&write| write <= epoch);
+            return notes.latest_in(first, first + 1) <= epoch || notes.written.get(&first).is_none_or(|&write| write <= epoch);
         }
         let oldest = if ranged != 0 {
             ranged
@@ -236,7 +263,7 @@ impl Notes {
         let last = first + taken.len();
         let current = |shard, from, to| {
             let notes = self.read(shard);
-            notes.latest <= oldest
+            notes.latest_in(from, to) <= oldest
                 || notes.written.range(from..to).all(|(&page, &write)| write <= taken[page - first].max(ranged))
         };
         if let Some(mut pieces) = pieces(first, last) {
@@ -3788,8 +3815,9 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
             _ => g.changing.push((first, last)),
         }
     }
-    let blocks: Vec<usize> = g.protected.range(at / BLOCK..at.saturating_add(len).div_ceil(BLOCK)).collect();
-    for block in blocks {
+    // The write guard excludes other writers; the bitmap iterator
+    // snapshots a word before yielding its set bits.
+    for block in g.protected.range(at / BLOCK..at.saturating_add(len).div_ceil(BLOCK)) {
         g.protected.remove(block);
         g.clean.remove(block);
         PUBLISHED.clear(block);
@@ -3859,6 +3887,10 @@ fn allocation_end(at: usize, inside: usize) -> usize {
 
 /// What is known of `[first, last)` as view memory ([`VIEWS`]) is forgotten.
 fn forget_views(first: usize, last: usize) {
+    if first + 1 == last {
+        VIEWS.take(first);
+        return;
+    }
     if !VIEWS.any(first, last) {
         return;
     }
@@ -3882,19 +3914,21 @@ fn title_memory_changed(at: usize, len: usize) -> std::sync::RwLockWriteGuard<'s
     crate::inplace::title_memory_freeing(at, len);
     let mut g = guards();
     let range = at / BLOCK..at.saturating_add(len).div_ceil(BLOCK);
-    let absent: Vec<usize> = g.absent.range(range.clone()).collect();
-    for block in absent {
+    for block in g.absent.range(range.clone()) {
         g.absent.remove(block);
         if g.held.remove(block) {
             PUBLISHED.clear(block);
         }
     }
-    let foreign: Vec<usize> = g.foreign.range(range.clone()).copied().collect();
-    for block in foreign {
-        g.foreign.remove(&block);
+    if range.start + 1 == range.end {
+        g.foreign.remove(&range.start);
+    } else {
+        let foreign: Vec<usize> = g.foreign.range(range.clone()).copied().collect();
+        for block in foreign {
+            g.foreign.remove(&block);
+        }
     }
-    let aliased: Vec<usize> = g.aliased.range(range).collect();
-    for block in aliased {
+    for block in g.aliased.range(range) {
         g.aliased.remove(block);
     }
     g
@@ -5938,6 +5972,34 @@ mod port7_tests {
         let taken = vec![0; (4 * SHARDS + 1) << SHARD_SHIFT];
         assert!(notes.unchanged_since(0, &taken, 24));
         assert!(!notes.unchanged_since(0, &taken, 23));
+    }
+
+    #[test]
+    fn clean_checks_distinguish_chunks_and_handle_collisions() {
+        let mut notes = Notes::new();
+        let chunk = 1 << CHUNK_SHIFT;
+        let next_piece_in_shard = SHARDS << SHARD_SHIFT;
+        // There is a newer write in the shard, but not in the queried chunk.
+        notes.note(0, WHOLE, 5);
+        notes.note(chunk, WHOLE, 11);
+        assert!(notes.unchanged_since(0, &[5, 5], 0));
+        assert!(notes.unchanged_since(0, &[0, 0], 5));
+        assert!(!notes.unchanged_since(0, &[0, 5], 0));
+
+        notes.note(chunk - 1, WHOLE, 7);
+        notes.note(chunk - 1 + next_piece_in_shard, WHOLE, 19);
+        notes.note(chunk - 1, WHOLE, 3);
+
+        assert!(notes.unchanged_since(chunk - 2, &[7, 7], 0));
+        assert!(!notes.unchanged_since(chunk - 2, &[7, 6], 0));
+        assert!(!notes.unchanged_since(chunk - 1, &[7, 10], 0));
+        assert!(notes.unchanged_since(chunk - 1, &[7, 11], 0));
+        assert!(!notes.unchanged_since(chunk - 1 + next_piece_in_shard, &[18], 0));
+
+        notes.note(3 * chunk, WHOLE, 150);
+        assert!(notes.unchanged_since(chunk - 1, &[19, 19], 0));
+        notes.note(chunk, WHOLE, 151);
+        assert!(!notes.unchanged_since(chunk - 1, &[150, 150], 0));
     }
 
     /// Noted out of order (shared noters' numbers may come in any order): a

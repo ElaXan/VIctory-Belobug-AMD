@@ -317,6 +317,58 @@ fn read_back_of(
     }
 }
 
+struct PendingFrame {
+    frame: u64,
+    buffer: ID3D12Resource,
+    footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+    fence: ID3D12Fence,
+    value: u64,
+}
+
+impl PendingFrame {
+    fn save(self) {
+        // SAFETY: a live fence of the queue that recorded the readback.
+        // D3D12 waits on this calling thread when no event is supplied.
+        let done = unsafe {
+            self.fence.SetEventOnCompletion(self.value, Default::default()).is_ok()
+                && self.fence.GetCompletedValue() != u64::MAX
+        };
+        if done {
+            save_read_back(self.frame, &self.buffer, &self.footprint);
+        } else {
+            tracing::warn!(frame = self.frame, "frame not saved: GPU readback did not complete");
+        }
+    }
+}
+
+/// Saves a presented screenshot after its copy has run, without stopping
+/// the submit lane. The list also keeps the buffer until its flight lands.
+pub(crate) fn save_when_ready(
+    frame: u64,
+    buffer: ID3D12Resource,
+    footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+    fence: ID3D12Fence,
+    value: u64,
+) {
+    use std::sync::mpsc::{SyncSender, TrySendError, sync_channel};
+    static WORKER: std::sync::LazyLock<Option<SyncSender<PendingFrame>>> = std::sync::LazyLock::new(|| {
+        let (send, receive) = sync_channel::<PendingFrame>(8);
+        std::thread::Builder::new().name("victory-capture".into())
+            .spawn(move || receive.into_iter().for_each(PendingFrame::save))
+            .ok()
+            .map(|_| send)
+    });
+    let pending = PendingFrame { frame, buffer, footprint, fence, value };
+    if let Some(worker) = &*WORKER {
+        match worker.try_send(pending) {
+            Ok(()) => {}
+            Err(TrySendError::Full(frame) | TrySendError::Disconnected(frame)) => frame.save(),
+        }
+    } else {
+        pending.save();
+    }
+}
+
 /// Saves a frame read back by [`read_back`] (8-bit color only).
 pub(crate) fn save_read_back(
     frame: u64,
@@ -333,13 +385,13 @@ pub(crate) fn save_read_back(
         }
     };
     let mut data = std::ptr::null_mut();
-    // SAFETY: the copy finished (every submission is waited for); the
-    // mapping spans the footprint's rows.
+    // SAFETY: the caller waited for this copy's fence. The mapping spans
+    // the rows, but need not include padding after the last one.
     unsafe {
         if buffer.Map(0, None, Some(&mut data)).is_err() {
             return;
         }
-        let len = f.RowPitch as usize * f.Height as usize;
+        let len = f.RowPitch as usize * f.Height.saturating_sub(1) as usize + f.Width as usize * 4;
         let rows = std::slice::from_raw_parts(data.cast::<u8>(), len);
         save(frame, f.Width, f.Height, f.RowPitch as usize, bgra, rows);
         buffer.Unmap(0, None);
@@ -376,6 +428,10 @@ pub(crate) fn note_target(resource: crate::object::This) {
 
 /// At the present of frame `frame`: saves the noted targets.
 pub(crate) fn dump_targets(frame: u64) {
+    if !dump_on() {
+        return;
+    }
+    crate::queue::before_sync();
     use std::sync::atomic::Ordering::Relaxed;
     let targets = std::mem::take(&mut *TARGETS.lock().unwrap_or_else(|e| e.into_inner()));
     let Some(host) = crate::host::host() else { return };

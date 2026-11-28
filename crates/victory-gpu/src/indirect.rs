@@ -574,10 +574,10 @@ fn batch_clamp() -> Option<&'static Clamp> {
 /// and the scratch buffer its places are in. Replaces the list's compute
 /// root signature and pipeline (callers bind theirs after). `None` if the
 /// clamp is not available.
-pub(crate) fn open_batch(
+pub(crate) fn open_batch<'a>(
     list: &HostList,
     source: (u64, &ID3D12Resource),
-    recent: &[(u64, ID3D12Resource)],
+    recent: impl IntoIterator<Item = (u64, &'a ID3D12Resource)>,
 ) -> Option<(batch::Table, ID3D12Resource)> {
     let c = batch_clamp()?;
     let budget = list.budget()?;
@@ -591,13 +591,13 @@ pub(crate) fn open_batch(
     let mut ids = [0u64; batch::SOURCES];
     let mut sources = [gpu(source.1)?; batch::SOURCES];
     ids[0] = source.0;
-    let others = recent.iter().filter(|r| r.0 != source.0).take(batch::SOURCES - 1);
+    let others = recent.into_iter().filter(|&(id, _)| id != source.0).take(batch::SOURCES - 1);
     for (i, (id, buffer)) in others.enumerate() {
         if let Some(at) = gpu(buffer) {
             // Bound, and read only if a job names it: kept alive like the
             // copies draws read (`Shadow::refresh`).
             list.keep(buffer);
-            (ids[i + 1], sources[i + 1]) = (*id, at);
+            (ids[i + 1], sources[i + 1]) = (id, at);
         }
     }
     #[cfg(feature = "diagnostics")]
@@ -897,7 +897,7 @@ void main() {
         };
         let compare = compile_cs(&warp.device, crate::host::CARD_COMPARE).expect("the card compare must compile on WARP");
         const PIECE: usize = 64 << 10;
-        const PIECES: u32 = 3;
+        const PIECES: u32 = 5;
         let size = PIECE * PIECES as usize;
         let (_now, now_ptr, now_gpu) = warp.shared_buffer(size as u64);
         let (_hashes, _, hashes_gpu) = warp.shared_buffer(16 * u64::from(PIECES));
@@ -905,9 +905,8 @@ void main() {
         let content: Vec<u8> = (0..size).map(|i| (i * 31 + i / 251) as u8).collect();
         // SAFETY: the mapping holds `size` bytes.
         unsafe { std::ptr::copy_nonoverlapping(content.as_ptr(), now_ptr, size) };
-        // One pass over the three pieces; what it left in `differs` (7s
-        // where it stored nothing).
-        let run = |warp: &mut WarpHarness, mode: u32| -> [u32; 3] {
+        // What the pass left in `differs` (7s where it stored nothing).
+        let run_with = |warp: &mut WarpHarness, constants: [u32; 6], groups| -> [u32; PIECES as usize] {
             // SAFETY: our open list, live buffers, the compare's own root
             // signature; the mappings hold what is read and written.
             unsafe {
@@ -916,17 +915,16 @@ void main() {
                 }
                 warp.list.SetComputeRootSignature(&compare.root);
                 warp.list.SetPipelineState(&compare.pso);
-                let constants = [0u32, 0, size as u32, PIECES, 0, mode];
                 warp.list.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
                 warp.list.SetComputeRootShaderResourceView(1, now_gpu);
                 warp.list.SetComputeRootUnorderedAccessView(2, hashes_gpu);
                 warp.list.SetComputeRootUnorderedAccessView(3, differs_gpu);
-                warp.list.Dispatch(PIECES, 1, 1);
+                warp.list.Dispatch(groups, 1, 1);
             }
             warp.submit_and_wait();
             // SAFETY: as above.
-            let found = [0, 1, 2].map(|piece| unsafe { differs_ptr.cast::<u32>().add(piece).read_volatile() });
-            if mode == 0 {
+            let found = std::array::from_fn(|piece| unsafe { differs_ptr.cast::<u32>().add(piece).read_volatile() });
+            if !matches!(constants[5], 1 | 2) {
                 return found;
             }
             // Above the flag, the hash: as `host::torn` makes it of the bytes.
@@ -937,28 +935,42 @@ void main() {
             }
             found.map(|d| d & 1)
         };
+        let run = |warp: &mut WarpHarness, mode| run_with(warp, [0, 0, size as u32, PIECES, 0, mode], PIECES);
         let at = PIECE + 1234;
         // SAFETY (each): inside the mapping.
         let set = |value: u8| unsafe { now_ptr.add(at).write_volatile(value) };
         // 0: the hashes are stored, nothing is flagged.
-        assert_eq!(run(&mut warp, 0), [7, 7, 7]);
-        assert_eq!(run(&mut warp, 1), [0, 0, 0]);
+        assert_eq!(run(&mut warp, 0), [7; PIECES as usize]);
+        assert_eq!(run(&mut warp, 1), [0; PIECES as usize]);
         // A change in the second piece: flagged, and with 1 flagged again
         // (the hash stays the old one).
         set(content[at] ^ 0x40);
-        assert_eq!(run(&mut warp, 1), [0, 1, 0]);
-        assert_eq!(run(&mut warp, 1), [0, 1, 0]);
+        assert_eq!(run(&mut warp, 1), [0, 1, 0, 0, 0]);
+        assert_eq!(run(&mut warp, 1), [0, 1, 0, 0, 0]);
         // Changed back: with 1 the piece looks untouched.
         set(content[at]);
-        assert_eq!(run(&mut warp, 1), [0, 0, 0]);
+        assert_eq!(run(&mut warp, 1), [0; PIECES as usize]);
         // With 2 the change is flagged once, and the hash is the new one.
         set(content[at] ^ 0x40);
-        assert_eq!(run(&mut warp, 2), [0, 1, 0]);
-        assert_eq!(run(&mut warp, 2), [0, 0, 0]);
+        assert_eq!(run(&mut warp, 2), [0, 1, 0, 0, 0]);
+        assert_eq!(run(&mut warp, 2), [0; PIECES as usize]);
         // Changed back: flagged, where 1 saw nothing.
         set(content[at]);
-        assert_eq!(run(&mut warp, 2), [0, 1, 0]);
-        assert_eq!(run(&mut warp, 2), [0, 0, 0]);
+        assert_eq!(run(&mut warp, 2), [0, 1, 0, 0, 0]);
+        assert_eq!(run(&mut warp, 2), [0; PIECES as usize]);
+
+        // Only the bytes in sent-up pieces get new baseline hashes.
+        for piece in 0..PIECES as usize {
+            let at = piece * PIECE + 1234;
+            // SAFETY: inside the mapping and the card isn't accessing it.
+            unsafe { now_ptr.add(at).write_volatile(content[at] ^ 0x40) };
+        }
+        let sent = [0, 2, 4].map(|first| crate::shadow::CardSpan {
+            from: first * PIECE as u32, to: (first + 1) * PIECE as u32, first, pieces: 1, skew: 0,
+        });
+        let (constants, count) = crate::host::rehash_batch(&sent, size as u32).unwrap();
+        assert_eq!(run_with(&mut warp, constants, count), [7; PIECES as usize]);
+        assert_eq!(run(&mut warp, 1), [0, 1, 0, 1, 0]);
     }
 
     /// What the passes over copies in the card's memory cost on the card
@@ -3213,11 +3225,12 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
         let worker = compile_cs(&host.device, WORKER_CS).expect("worker shader must compile");
         let signature = one_argument(&host.device, 2, 12);
         let mut sources = Vec::new();
-        for first in [1u32, 100] {
+        let starts = [1u32, 100, 200, 300];
+        for first in starts {
             let Some((buffer, ptr)) = host.shared_buffer(1024) else {
                 return;
             };
-            for i in 0..16u32 {
+            for i in 0..32u32 {
                 for (w, word) in [first + i, 1, 1].into_iter().enumerate() {
                     // SAFETY: inside the mapping.
                     unsafe { ptr.cast::<u32>().add(i as usize * 8 + w).write_volatile(word) };
@@ -3236,8 +3249,8 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
             let mut expected = 0;
             // More batches than one scratch buffer holds.
             for k in 0..12u32 {
-                let (mut table, scratch) =
-                    open_batch(&list, (1, &sources[0]), &[(1, sources[0].clone()), (2, sources[1].clone())]).unwrap();
+                let recent = sources.iter().enumerate().skip(1).map(|(i, buffer)| (i as u64 + 1, buffer));
+                let (mut table, scratch) = open_batch(&list, (1, &sources[0]), recent).unwrap();
                 // SAFETY: an open list; the worker's root signature and
                 // pipeline; buffers the test holds until the list has run.
                 unsafe {
@@ -3245,11 +3258,17 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
                     list.list.SetPipelineState(&worker.pso);
                     list.list.SetComputeRootUnorderedAccessView(0, hits_gpu);
                 }
-                for (id, record) in [(1u64, 3 + k % 4), (2, 5), (1, 0), (2, 5)] {
+                // The first batch crosses the 64-job boundary, with
+                // distinguishable dispatch counts from all four sources.
+                let extra = if k == 0 { 72 } else { 0 };
+                let records = [(1u64, 3 + k % 4), (2, 5), (1, 0), (2, 5)]
+                    .into_iter()
+                    .chain((0..extra).map(|i| (1 + u64::from(i % 4), i / 4)));
+                for (id, record) in records {
                     let at = table.place(id, u64::from(record) * 32, 2).unwrap();
                     // SAFETY: as above.
                     unsafe { list.list.ExecuteIndirect(&signature, 1, &scratch, at, None, 0) };
-                    expected += record + if id == 1 { 1 } else { 100 };
+                    expected += record + starts[id as usize - 1];
                 }
             }
             list.close();

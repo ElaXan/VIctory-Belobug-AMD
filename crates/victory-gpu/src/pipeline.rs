@@ -420,7 +420,8 @@ struct Pipeline {
     packet: [u32; 8],
     /// Each used stage's container.
     shaders: Vec<Arc<Shader>>,
-    /// Whether a list has bound it yet (its shaders are logged then).
+    /// Whether first-bind diagnostics have logged the pipeline.
+    #[cfg(feature = "diagnostics")]
     bound: std::sync::atomic::AtomicBool,
     /// What its host pipeline is made from, and the host pipeline once made
     /// (by a worker: the title may release the pipeline meanwhile).
@@ -440,10 +441,10 @@ fn pipeline<'a>(this: This) -> &'a Pipeline {
     unsafe { &*this.cast::<Pipeline>() }
 }
 
-/// List method: logs each pipeline's shaders the first time a list binds
-/// it, so a run lists the shaders its frames need first.
+/// Logs the shaders needed by each pipeline on its first bind when enabled.
+#[cfg(feature = "diagnostics")]
 pub(crate) fn bound(this: This) {
-    if this.is_null() {
+    if this.is_null() || !tracing::enabled!(target: "victory_gpu::pipeline::first_bind", tracing::Level::DEBUG) {
         return;
     }
     let p = pipeline(this);
@@ -452,7 +453,7 @@ pub(crate) fn bound(this: This) {
     }
     let frame = crate::frame::current();
     for shader in &p.shaders {
-        tracing::info!(pipeline = ?this, frame, stage = shader.stage, size = shader.container.len(), hash = %shader.hash, "first bind");
+        tracing::debug!(target: "victory_gpu::pipeline::first_bind", pipeline = ?this, frame, stage = shader.stage, size = shader.container.len(), hash = %shader.hash, "first bind");
     }
 }
 
@@ -597,6 +598,7 @@ fn hand_out(
         #[cfg(windows)]
         builder,
         shaders,
+        #[cfg(feature = "diagnostics")]
         bound: std::sync::atomic::AtomicBool::new(false),
     });
     object::hand_out(PIPELINE, pipeline, iid, &PIPELINE_IIDS, out)
